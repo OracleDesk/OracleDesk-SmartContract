@@ -634,6 +634,21 @@ propose_agent() {
 propose_agent maker "$MAKER" $((ROLE_CREATE | ROLE_SETTLE)) "$MAKER_MAX_TRADE" "$MAKER_MAX_DAILY"
 propose_agent trader "$TRADER" $((ROLE_TRADE | ROLE_SETTLE)) "$TRADER_MAX_TRADE" "$TRADER_MAX_DAILY"
 
+# --- fund the treasury with test USDC ---------------------------------------
+# The treasury is a share vault: collateral sent to it directly would be a
+# donation to existing shareholders, so the deployer mints to itself and
+# deposits, receiving shares (docs/adr/0005-treasury-vault.md).
+TREASURY_FUNDED=$(json_get .treasury_funded_amount)
+FUND_AMOUNT=${TREASURY_FUND_AMOUNT:-10000000000000} # 1,000,000 USDC
+if [ "$SKIP_FUNDING" = "1" ]; then
+  log "SKIP_FUNDING=1: leaving generation-2 treasury unfunded for migration capital transfer"
+elif [ "$TREASURY_FUNDED" != "$FUND_AMOUNT" ]; then
+  log "minting $FUND_AMOUNT stroops of test USDC and depositing it into the treasury"
+  stellar contract invoke --id "$USDC" --source-account "$DEPLOYER_KEY" \
+    --network "$NETWORK" -- mint --to "$DEPLOYER" --amount "$FUND_AMOUNT"
+  stellar contract invoke --id "$TREASURY" --source-account "$DEPLOYER_KEY" \
+    --network "$NETWORK" -- deposit --from "$DEPLOYER" --amount "$FUND_AMOUNT"
+  json_set --arg a "$FUND_AMOUNT" '.treasury_funded_amount = $a'
 # --- fund the treasury (#132, #134) -----------------------------------------
 if [ "$COLLATERAL_MODE" = "self-issued" ]; then
   MINTED_TOTAL=$(json_get .treasury_minted_total)
