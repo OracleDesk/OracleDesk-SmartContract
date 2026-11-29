@@ -36,7 +36,7 @@ export class ChainStateReader {
 
     // Fetch portfolio and markets concurrently
     const [portfolioResult, marketResults] = await Promise.allSettled([
-      Promise.resolve(defaultPortfolio()),
+      this.readPortfolio(errors),
       this.readMarkets(marketIds, errors),
     ]);
 
@@ -82,7 +82,8 @@ export class ChainStateReader {
       this.opts.server.getLedgerEntries(...keys),
       RPC_TIMEOUT_MS,
       "getLedgerEntries(markets) timed out",
-    );
+    ) as { entries?: RpcLedgerEntry[]; latestLedger?: number };
+    const latestLedger = entries.latestLedger ?? Math.max(0, ...(entries.entries ?? []).map((e) => e.lastModifiedLedgerSeq));
 
     const markets = new Map<bigint, ChainMarket>();
     let minLedger = Infinity;
@@ -90,8 +91,14 @@ export class ChainStateReader {
 
     const marketEntries: RpcLedgerEntry[] = [];
     const settleEntries: RpcLedgerEntry[] = [];
-    for (const entry of (entries as any).entries ?? []) {
+    for (const entry of entries.entries ?? []) {
       const typed = entry as RpcLedgerEntry;
+      // Archived persistent entries still have bytes on RPC, but reading them
+      // as live would trade against stale reserves (#323).
+      if (typed.liveUntilLedgerSeq !== undefined && typed.liveUntilLedgerSeq < latestLedger) {
+        errors.push({ scope: "market-archived", message: `market entry expired at ledger ${typed.liveUntilLedgerSeq}; restore it before use` });
+        continue;
+      }
       minLedger = Math.min(minLedger, typed.lastModifiedLedgerSeq);
       maxLedger = Math.max(maxLedger, typed.lastModifiedLedgerSeq);
       try {
@@ -117,6 +124,21 @@ export class ChainStateReader {
     };
   }
 
+  private async readPortfolio(errors: Snapshot["errors"] = []): Promise<PortfolioState> {
+    const key = buildPortfolioKey(this.opts.portfolioContractId);
+    const entries = await withTimeout(
+      this.opts.server.getLedgerEntries(key),
+      RPC_TIMEOUT_MS,
+      "getLedgerEntries(portfolio) timed out",
+    ) as { entries?: RpcLedgerEntry[]; latestLedger?: number };
+    const first = entries.entries?.[0];
+    if (!first) return defaultPortfolio();
+    if (first.liveUntilLedgerSeq !== undefined && first.liveUntilLedgerSeq < (entries.latestLedger ?? 0)) {
+      errors.push({ scope: "portfolio-archived", message: `portfolio entry expired at ledger ${first.liveUntilLedgerSeq}; restore it before use` });
+      return defaultPortfolio();
+    }
+    return decodePortfolioEntry(first);
+  }
 }
 
 // ── XDR helpers ──────────────────────────────────────────────────────────────
@@ -142,6 +164,16 @@ function buildSettleKey(contractId: string, marketId: bigint): xdr.LedgerKey {
         xdr.ScVal.scvSymbol("Settle"),
         xdr.ScVal.scvU64(xdr.Uint64.fromString(String(marketId))),
       ]),
+      durability: xdr.ContractDataDurability.persistent(),
+    }),
+  );
+}
+
+function buildPortfolioKey(contractId: string): xdr.LedgerKey {
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Address(contractId).toScAddress(),
+      key: xdr.ScVal.scvSymbol("PortfolioState"),
       durability: xdr.ContractDataDurability.persistent(),
     }),
   );

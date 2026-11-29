@@ -151,7 +151,13 @@ export const Errors = {
   /**
    * The `Other` allow-list is full, or a grace above the maximum.
    */
-  3056: {message:"LimitExceeded"}
+  3056: {message:"LimitExceeded"},
+  /** Caller is not an admin-registered availability reporter (#325). */
+  3057: {message:"NotAvailabilityReporter"},
+  /** The trace has no active reporter-owned `unavail` flag (#325). */
+  3058: {message:"NotAvailabilityFlag"},
+  /** The same trace was toggled again before AVAIL_MIN_TOGGLE_SECS elapsed (#325). */
+  3059: {message:"AvailabilityToggleTooSoon"}
 }
 
 
@@ -286,6 +292,26 @@ export interface SigningKeyRecord {
 
 
 export interface Client {
+
+  /**
+   * Construct and simulate a set_availability_reporter transaction (#325).
+   */
+  set_availability_reporter: ({reporter, enabled}: {reporter: string, enabled: boolean}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
+   * Construct and simulate a availability_reporter transaction (#325).
+   */
+  availability_reporter: ({reporter}: {reporter: string}, options?: MethodOptions) => Promise<AssembledTransaction<boolean>>
+
+  /**
+   * Construct and simulate a report_unavailable transaction (#325).
+   */
+  report_unavailable: ({reporter, trace_id}: {reporter: string, trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
+
+  /**
+   * Construct and simulate a clear_unavailable transaction (#325).
+   */
+  clear_unavailable: ({reporter, trace_id}: {reporter: string, trace_id: u64}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
   /**
    * Construct and simulate a admin transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    */
@@ -861,7 +887,12 @@ export class Client extends ContractClient {
         "AAAAAAAAAHJBIHBhZ2Ugb2YgZXZlcnkgdHJhY2UgZm9yIGAobWFya2V0X2lkLCBhY3Rpb24pYCwgaW4gcHVibGlzaCBvcmRlcgooIzU3KSDigJQgZS5nLiBldmVyeSBgQnV5YCBkZWNpc2lvbiBvbiBtYXJrZXQgNy4AAAAAABd0cmFjZXNfYnlfbWFya2V0X2FjdGlvbgAAAAAEAAAAAAAAAAltYXJrZXRfaWQAAAAAAAAGAAAAAAAAAAZhY3Rpb24AAAAAB9AAAAALVHJhY2VBY3Rpb24AAAAAAAAAAAVzdGFydAAAAAAAAAYAAAAAAAAABWxpbWl0AAAAAAAABAAAAAEAAAPpAAAH0AAAAAlUcmFjZVBhZ2UAAAAAAAAD",
         "AAAAAAAAADpOdW1iZXIgb2YgdHJhY2VzIGZvciB0aGUgYChtYXJrZXRfaWQsIGFjdGlvbilgIHBhaXIgKCM1NykuAAAAAAAZbWFya2V0X2FjdGlvbl90cmFjZV9jb3VudAAAAAAAAAIAAAAAAAAACW1hcmtldF9pZAAAAAAAAAYAAAAAAAAABmFjdGlvbgAAAAAH0AAAAAtUcmFjZUFjdGlvbgAAAAABAAAABg==",
         "AAAAAAAAAAAAAAAZc2lnbmluZ19rZXlfaGlzdG9yeV9jb3VudAAAAAAAAAEAAAAAAAAABWFnZW50AAAAAAAAEwAAAAEAAAAE",
-        "AAAAAAAAAAAAAAAccHVibGlzaF9jaGFpbmVkX3RyYWNlX3NpZ25lZAAAAAkAAAAAAAAABWFnZW50AAAAAAAAEwAAAAAAAAAJbWFya2V0X2lkAAAAAAAABgAAAAAAAAAGYWN0aW9uAAAAAAfQAAAAC1RyYWNlQWN0aW9uAAAAAAAAAAAKdHJhY2VfaGFzaAAAAAAD7gAAACAAAAAAAAAACGlwZnNfY2lkAAAAEAAAAAAAAAAMZXhwZWN0ZWRfc2VxAAAABgAAAAAAAAAPcHJldl90cmFjZV9oYXNoAAAAA+4AAAAgAAAAAAAAAAtzaWduaW5nX2tleQAAAAPuAAAAIAAAAAAAAAAJc2lnbmF0dXJlAAAAAAAD7gAAAEAAAAABAAAD6QAAAAYAAAAD" ]),
+        "AAAAAAAAAAAAAAAccHVibGlzaF9jaGFpbmVkX3RyYWNlX3NpZ25lZAAAAAkAAAAAAAAABWFnZW50AAAAAAAAEwAAAAAAAAAJbWFya2V0X2lkAAAAAAAABgAAAAAAAAAGYWN0aW9uAAAAAAfQAAAAC1RyYWNlQWN0aW9uAAAAAAAAAAAKdHJhY2VfaGFzaAAAAAAD7gAAACAAAAAAAAAACGlwZnNfY2lkAAAAEAAAAAAAAAAMZXhwZWN0ZWRfc2VxAAAABgAAAAAAAAAPcHJldl90cmFjZV9oYXNoAAAAA+4AAAAgAAAAAAAAAAtzaWduaW5nX2tleQAAAAPuAAAAIAAAAAAAAAAJc2lnbmF0dXJlAAAAAAAD7gAAAEAAAAABAAAD6QAAAAYAAAAD",
+        "AAAAAAAAAD1BZG1pbiBhbGxvdy1saXN0IGZvciBkZWxlZ2F0ZWQgYXZhaWxhYmlsaXR5IHJlcG9ydGVycyAoIzMyNSkuAAAAAAAAGXNldF9hdmFpbGFiaWxpdHlfcmVwb3J0ZXIAAAAAAAACAAAAAAAAAAhyZXBvcnRlcgAAABMAAAAAAAAAB2VuYWJsZWQAAAAAAQAAAAEAAAPpAAAAAAAAAAM=",
+        "AAAAAAAAADdXaGV0aGVyIGByZXBvcnRlcmAgbWF5IHJhaXNlIGF2YWlsYWJpbGl0eSBmbGFncyAoIzMyNSkuAAAAABVhdmFpbGFiaWxpdHlfcmVwb3J0ZXIAAAAAAAABAAAAAAAAAAhyZXBvcnRlcgAAABMAAAABAAAAAQ==",
+        "AAAAAAAAAEtGbGFncyBhIHRyYWNlIHdob3NlIGNvbnRlbnQgaXMgdW5hdmFpbGFibGUsIGFzIGEgZGVsZWdhdGVkIHJlcG9ydGVyICgjMzI1KS4AAAAAEnJlcG9ydF91bmF2YWlsYWJsZQAAAAAAAgAAAAAAAAAIcmVwb3J0ZXIAAAATAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAD6QAAAAAAAAAD",
+        "AAAAAAAAAEtDbGVhcnMgb25seSBhbiBhY3RpdmUgYHVuYXZhaWxgIGZsYWcgcmFpc2VkIGJ5IHRoZSBjYWxsaW5nIHJlcG9ydGVyICgjMzI1KS4AAAAAEWNsZWFyX3VuYXZhaWxhYmxlAAAAAAAAAgAAAAAAAAAIcmVwb3J0ZXIAAAATAAAAAAAAAAh0cmFjZV9pZAAAAAYAAAABAAAD6QAAAAAAAAAD",
+        "AAAABQAAAAAAAAAAAAAAF0F2YWlsYWJpbGl0eVJlcG9ydGVyU2V0AAAAAAEAAAAZYXZhaWxhYmlsaXR5X3JlcG9ydGVyX3NldAAAAAAAAAIAAAAAAAAAAAAAAAhyZXBvcnRlcgAAABMAAAAAAAAAAwAAAAdlbmFibGVkAAAAAAEAAAAC" ]),
       options
     )
   }
@@ -939,6 +970,10 @@ export class Client extends ContractClient {
         traces_by_market_action: this.txFromJSON<Result<TracePage>>,
         market_action_trace_count: this.txFromJSON<u64>,
         signing_key_history_count: this.txFromJSON<u32>,
-        publish_chained_trace_signed: this.txFromJSON<Result<u64>>
+        publish_chained_trace_signed: this.txFromJSON<Result<u64>>,
+        set_availability_reporter: this.txFromJSON<Result<void>>,
+        availability_reporter: this.txFromJSON<boolean>,
+        report_unavailable: this.txFromJSON<Result<void>>,
+        clear_unavailable: this.txFromJSON<Result<void>>
   }
 }

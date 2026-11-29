@@ -2,6 +2,12 @@
 
 ## 0.2.0
 
+- Added the `#325` delegated availability reporter interface:
+  `set_availability_reporter`, `availability_reporter`, `report_unavailable`
+  and `clear_unavailable`, the `AvailabilityReporterSet` event, the
+  `Availability*` data keys, and errors 3057-3059. This is an additive
+  interface change; existing methods and error codes are unchanged.
+
 - Regenerated from source; the committed bindings had drifted from the
   contract (functions, types and errors already changed on `develop` now
   appear), which is part of why this is a breaking release.
