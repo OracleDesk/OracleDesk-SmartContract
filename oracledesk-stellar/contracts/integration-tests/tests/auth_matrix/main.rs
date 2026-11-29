@@ -1041,12 +1041,12 @@ fn auth_treasury_admin_actions_and_role_separation() {
             address: &w.agent,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "request_withdraw",
+                fn_name: "withdraw",
                 args: (w.random.clone(), 1i128).into_val(&w.env),
                 sub_invokes: &[],
             },
         }])
-        .try_request_withdraw(&w.random, &1i128);
+        .try_withdraw(&w.random, &1i128);
     assert!(result.is_err(), "agent must not withdraw vault capital");
 
     w.env.set_auths(&[]);
@@ -1091,19 +1091,19 @@ fn auth_treasury_admin_withdraw_and_collect_market_fees() {
             address: &w.admin,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "request_withdraw",
+                fn_name: "withdraw",
                 args: args.clone(),
                 sub_invokes: &[],
             },
         }])
-        .request_withdraw(&w.random, &1i128);
+        .withdraw(&w.random, &1i128);
     assert_eq!(
         w.env.auths(),
         vec![invocation(
             &w.env,
             &w.admin,
             &w.treasury_id,
-            "request_withdraw",
+            "withdraw",
             args.clone(),
             vec![],
         )]
@@ -1506,12 +1506,12 @@ fn treasury_admin_cannot_trade_and_agent_cannot_withdraw() {
             address: &w.agent,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
                 contract: &w.treasury_id,
-                fn_name: "request_withdraw",
+                fn_name: "withdraw",
                 args: (w.random.clone(), 1i128).into_val(&w.env),
                 sub_invokes: &[],
             },
         }])
-        .try_request_withdraw(&w.random, &1i128);
+        .try_withdraw(&w.random, &1i128);
     assert!(agent_withdraw.is_err());
 }
 
@@ -1710,10 +1710,22 @@ fn dummy_val(env: &Env, contract: &str, spec: &Json, signer: &Address) -> Val {
 
 fn spec_args(env: &Env, contract: &str, function: &str, signer: &Address) -> Vec<Val> {
     let key = format!("{contract}::{function}");
-    let inputs = spec_doc()
+    // The curated file wins; otherwise fall back to the generated interface so
+    // functions added on develop are still invoked with a valid argument list.
+    let spec = spec_doc();
+    let curated = spec
         .get("functions")
         .and_then(|f| f.get(key.as_str()))
         .and_then(Json::as_array);
+    let iface = interface_json(contract);
+    let generated = iface
+        .get("functions")
+        .and_then(|f| f.get(function))
+        .and_then(|f| f.get("spec"))
+        .and_then(|s| s.get("inputs"))
+        .and_then(Json::as_array)
+        .map(|args| args.iter().filter_map(|arg| arg.get("type_")).collect::<Vec<_>>());
+    let inputs = curated.map(|args| args.iter().collect::<Vec<_>>()).or(generated);
     let mut out = Vec::new(env);
     if let Some(inputs) = inputs {
         for ty in inputs {

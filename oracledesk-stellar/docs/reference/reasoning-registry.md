@@ -381,9 +381,9 @@ A proposed admin handover (#62). Absent when no transfer is pending.
 | 10 | `TraceAlreadyConsumed` | Trace already backed an action (#50). |
 | 11 | `NoPendingAdmin` | `accept_admin`/`cancel_admin_transfer` called with nothing proposed. |
 | 12 | `PendingAdminExpired` | A proposed admin handover was not accepted within its `expires_at`. |
-| 135 | `NotAvailabilityReporter` | Caller is not an admin-registered availability reporter (#325). |
-| 136 | `NotAvailabilityFlag` | The trace has no active reporter-owned `unavail` flag (#325). |
-| 137 | `AvailabilityToggleTooSoon` | The same trace was toggled again before AVAIL_MIN_TOGGLE_SECS elapsed (#325). |
+| 3057 | `NotAvailabilityReporter` | Caller is not an admin-registered availability reporter (#325). |
+| 3058 | `NotAvailabilityFlag` | The trace has no active reporter-owned `unavail` flag (#325). |
+| 3059 | `AvailabilityToggleTooSoon` | The same trace was toggled again before AVAIL_MIN_TOGGLE_SECS elapsed (#325). |
 
 ## Events
 

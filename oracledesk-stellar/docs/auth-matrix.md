@@ -4,6 +4,9 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 
 | Contract | Entrypoint | Class | Detail |
 | --- | --- | --- | --- |
+| `market-core` | `get_market_view` | View | spec-verified pure read |
+| `market-core` | `is_closed` | View | spec-verified pure read |
+| `market-core` | `purge_closed_positions` | Permissionless | anyone may prune closed position entries |
 | `market-core` | `__constructor` | Permissionless | deployment only |
 | `market-core` | `add_collateral` | Signer | Admin |
 | `market-core` | `set_collateral_enabled` | Signer | Admin |
@@ -58,6 +61,22 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `market-core` | `breaker_config` | View | spec-verified pure read |
 | `market-core` | `breaker_state` | View | spec-verified pure read |
 | `market-core` | `would_trip` | View | spec-verified pure read |
+| `resolver` | `attest_v1_disabled` | View | spec-verified pure read |
+| `resolver` | `consent_resolver_migration` | Signer | Admin |
+| `resolver` | `disable_attest_v1` | Signer | Admin |
+| `resolver` | `finalize_signers_for` | Signer | Caller |
+| `resolver` | `fund_bounty` | Signer | Caller |
+| `resolver` | `reclaim_bounty` | Signer | Caller |
+| `resolver` | `register_hybrid_v2_spec` | View | spec-verified pure read |
+| `resolver` | `resolution_role` | View | spec-verified pure read |
+| `resolver` | `resolve_price_for` | Signer | Caller |
+| `resolver` | `scaled_snapshot` | View | spec-verified pure read |
+| `resolver` | `set_bounty_token` | Signer | Admin |
+| `resolver` | `signature_weight` | View | spec-verified pure read |
+| `resolver` | `snapshot_twap_samples` | Signer | Caller |
+| `resolver` | `submit_signatures_v2` | Permissionless | signatures carry the authority; no tx signer is required |
+| `resolver` | `twap_grid` | View | spec-verified pure read |
+| `resolver` | `twap_samples` | View | spec-verified pure read |
 | `resolver` | `legacy_spec_hash` | Permissionless | pure hash helper |
 | `resolver` | `spec_v2_hash` | Permissionless | pure hash helper |
 | `resolver` | `scaled_spec_hash` | Permissionless | pure hash helper |
@@ -117,6 +136,39 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `resolver` | `state` | View | spec-verified pure read |
 | `resolver` | `spec_kind` | View | spec-verified pure read |
 | `resolver` | `trade_status` | View | spec-verified pure read |
+| `treasury` | `accept_predecessor` | Signer | Admin |
+| `treasury` | `assets_of` | View | spec-verified pure read |
+| `treasury` | `begin_migration` | Signer | Admin |
+| `treasury` | `cancel_data_budget` | Signer | Admin |
+| `treasury` | `cancel_migration` | Signer | Admin |
+| `treasury` | `cancel_withdraw` | Signer | Holder |
+| `treasury` | `core_accounting_initialized` | View | spec-verified pure read |
+| `treasury` | `core_status` | View | spec-verified pure read |
+| `treasury` | `estimated_unlock` | View | spec-verified pure read |
+| `treasury` | `execute_data_budget` | Permissionless | executable only after the pending-config timelock |
+| `treasury` | `exit_to_successor` | Signer | Holder |
+| `treasury` | `fund_data_spend` | Signer | Agent |
+| `treasury` | `init_core_accounting` | Permissionless | one-time migration from the current balance; no signer |
+| `treasury` | `known_cores` | View | spec-verified pure read |
+| `treasury` | `market_pnl_on` | View | spec-verified pure read |
+| `treasury` | `migrate_idle` | Signer | Admin |
+| `treasury` | `migration_state` | View | spec-verified pure read |
+| `treasury` | `migration_version` | View | spec-verified pure read |
+| `treasury` | `predecessor` | View | spec-verified pure read |
+| `treasury` | `queue_page` | View | spec-verified pure read |
+| `treasury` | `queue_position` | View | spec-verified pure read |
+| `treasury` | `realized_on` | View | spec-verified pure read |
+| `treasury` | `receive_collateral` | Signer | Caller |
+| `treasury` | `receive_migration` | Signer | Caller |
+| `treasury` | `retire_core` | Permissionless | guarded by accounting state; no signer |
+| `treasury` | `set_data_budget` | Signer | Admin |
+| `treasury` | `set_data_global_cap` | Signer | Admin |
+| `treasury` | `settle_market_on` | Signer | Caller |
+| `treasury` | `sweep_retired` | Permissionless | only a retired core can be swept |
+| `treasury` | `transfer_shares` | Signer | Holder |
+| `treasury` | `transfer_ticket` | Signer | Holder |
+| `treasury` | `unattributed_net` | View | spec-verified pure read |
+| `treasury` | `withdraw` | Signer | Admin |
 | `treasury` | `__constructor` | Permissionless | deployment only |
 | `treasury` | `get_config` | View | spec-verified pure read |
 | `treasury` | `get_global` | View | spec-verified pure read |
@@ -251,6 +303,16 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `set_successor` | Signer | Admin |
 | `treasury` | `migrate_markets` | Signer | Admin, Agent |
 | `treasury` | `unwind_sell` | Signer | Agent |
+| `reasoning-registry` | `action_grace` | View | spec-verified pure read |
+| `reasoning-registry` | `agent_chain_trace_at` | View | spec-verified pure read |
+| `reasoning-registry` | `extend_agent` | Permissionless | anyone may pay to extend an agent entry |
+| `reasoning-registry` | `extend_index` | Permissionless | anyone may pay to extend a secondary index |
+| `reasoning-registry` | `extend_traces` | Permissionless | anyone may pay to extend trace entries |
+| `reasoning-registry` | `is_trace_late` | View | spec-verified pure read |
+| `reasoning-registry` | `other_action_rule` | View | spec-verified pure read |
+| `reasoning-registry` | `other_actions` | View | spec-verified pure read |
+| `reasoning-registry` | `set_action_grace` | Signer | Admin |
+| `reasoning-registry` | `set_other_action` | Signer | Admin |
 | `reasoning-registry` | `__constructor` | Permissionless | deployment only |
 | `reasoning-registry` | `propose_admin` | Signer | Admin |
 | `reasoning-registry` | `accept_admin` | Signer | PendingAdmin |

@@ -12,7 +12,7 @@ doctest = false
 # `src/world.rs` is part of the library (integration tests link it as an
 # external crate), so these cannot be dev-dependencies: `cargo build
 # --workspace` must be able to compile the library without any test target.
-soroban-sdk = { version = "27.0.6", features = ["testutils", "experimental_spec_shaking_v2"] }
+soroban-sdk = { version = "=27.0.6", features = ["testutils", "experimental_spec_shaking_v2"] }
 treasury = { path = "../treasury" }
 market-core = { path = "../market-core" }
 resolver-contract = { package = "resolver", path = "../resolver" }
