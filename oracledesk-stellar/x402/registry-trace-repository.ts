@@ -42,9 +42,34 @@ export interface RegistryTrace {
   ipfs_cid: string;
   published_at: bigint;
 }
+const actionLabels = {
+  CreateMarket: "create_market",
+  ProposeMarket: "propose_market",
+  Buy: "buy",
+  Sell: "sell",
+  Skip: "skip",
+  Redeem: "redeem",
+  ClaimRemainder: "claim_remainder",
+  Resolve: "resolve",
+} as const;
+type ActionTag = keyof typeof actionLabels;
 export type RegistryAction =
-  | string
-  | { tag: string; values?: unknown[] };
+  | { tag: ActionTag; values?: void }
+  | { tag: "Other"; values: readonly [string] };
+
+export function normalizeAction(action: RegistryAction): string {
+  return action.tag === "Other" ? `Other:${action.values[0]}` : action.tag;
+}
+
+export function parseAction(value: string): RegistryAction {
+  const tag = (Object.keys(actionLabels) as ActionTag[]).find(
+    (tag) => value === tag || value === actionLabels[tag],
+  );
+  if (tag) return { tag };
+  const symbol = /^(?:other|Other):([A-Za-z0-9_]{1,32})$/.exec(value)?.[1];
+  if (symbol) return { tag: "Other", values: [symbol] };
+  throw new RangeError("Invalid trace action");
+}
 
 export interface RegistryTracePageEntry {
   trace_id: bigint;
@@ -73,7 +98,7 @@ export interface RegistryTraceReader {
   }): Promise<{ result: RegistryTracePage }>;
   traces_by_market_action?(args: {
     market_id: bigint;
-    action: string;
+    action: RegistryAction;
     start: bigint;
     limit: number;
   }): Promise<{ result: RegistryTracePage }>;
@@ -96,10 +121,7 @@ const DEFAULT_PAGE_LIMIT = 25;
 const MAX_PAGE_LIMIT = 25;
 
 export function actionLabel(action: RegistryAction): string {
-  if (typeof action === "string") return action.toLowerCase();
-  const tag = action.tag;
-  if (tag === "Other") return `other:${String(action.values?.[0] ?? "")}`;
-  return tag.replace(/[A-Z]/g, (c, i) => (i ? `_${c.toLowerCase()}` : c.toLowerCase()));
+  return action.tag === "Other" ? `other:${action.values[0]}` : actionLabels[action.tag];
 }
 
 function toTraceListEntry(traceId: string, trace: RegistryTrace): TraceListEntry {
@@ -156,9 +178,10 @@ export function toVerdict(raw: unknown): TraceVerdict {
         const reason = Array.isArray(obj["values"]) ? String(obj["values"][0] ?? "") : "";
         return { tag: "Flagged", values: [reason] as [string] };
       }
-      case "AgentRevokedAfter": {
+      case "AgentRevokedAfter":
+      case "KeyCompromised": {
         const ts = Array.isArray(obj["values"]) ? BigInt(String(obj["values"][0] ?? 0)) : 0n;
-        return { tag: "AgentRevokedAfter", values: [ts] as [bigint] };
+        return { tag, values: [ts] };
       }
       case "Late":
         return { tag: "Late" };
@@ -194,7 +217,7 @@ export class RegistryTraceRepository implements TraceRepository, TraceListReposi
             trace_id: id,
             received_hash: result.trace_hash,
           });
-          verdict = verdictRes.result;
+          verdict = toVerdict(verdictRes.result);
         } catch {
           // Contract-level error or method unavailable
         }
@@ -211,7 +234,7 @@ export class RegistryTraceRepository implements TraceRepository, TraceListReposi
         traceId,
         ipfsCid: result.ipfs_cid,
         traceHash: result.trace_hash.toString("hex"),
-        action: actionLabel(result.action),
+        action: normalizeAction(result.action),
         verdict,
         marketId: result.market_id,
         agent: result.agent,
@@ -305,7 +328,7 @@ export class RegistryTraceRepository implements TraceRepository, TraceListReposi
     if (!this.reader.traces_by_market_action) throw new Error("Market action index unavailable");
     const { result } = await this.reader.traces_by_market_action({
       market_id: BigInt(marketId),
-      action,
+      action: parseAction(action),
       start: parseStart(cursor),
       limit: clampLimit(limit),
     });
@@ -338,10 +361,11 @@ export class RegistryTraceRepository implements TraceRepository, TraceListReposi
       for (const id of ids) {
         try {
           const trace = (await this.get(id.toString()));
-          if (trace) entries.push(toTraceListEntry(id.toString(), {
-            market_id: market, agent: trace.agent ?? "", action: trace.action ?? "",
-            trace_hash: Buffer.from(trace.traceHash, "hex"), ipfs_cid: "", published_at: 0n,
-          }));
+          if (trace) entries.push({
+            traceId: id.toString(), marketId: market.toString(), agent: trace.agent ?? "",
+            action: trace.action ? actionLabel(parseAction(trace.action)) : "",
+            traceHash: trace.traceHash, publishedAt: "0",
+          });
           else entries.push({ traceId: id.toString(), traceHash: "", marketId: market.toString(), agent: "", action: "", publishedAt: "0", archived: true });
         } catch {
           entries.push({ traceId: id.toString(), traceHash: "", marketId: market.toString(), agent: "", action: "", publishedAt: "0", archived: true });
@@ -361,11 +385,36 @@ export interface RegistryConnection {
 export async function createRegistryTraceRepository(
   conn: RegistryConnection,
 ): Promise<RegistryTraceRepository> {
-  const { Client } = await import("@oracledesk/bindings-reasoning-registry");
-  const client = await Client.from({
+  const { Client, Errors } = await import("@oracledesk/bindings-reasoning-registry");
+  const client = new Client({
     contractId: conn.contractId,
     rpcUrl: conn.rpcUrl,
     networkPassphrase: conn.networkPassphrase,
   });
-  return new RegistryTraceRepository(client as unknown as RegistryTraceReader);
+  const errorCodes = new Map(Object.entries(Errors).map(([code, { message }]) => [message, code]));
+  const unwrap = <T>(tx: { result: {
+    isErr(): boolean;
+    unwrapErr(): { message: string };
+    unwrap(): T;
+  } }) => {
+    const result = tx.result;
+    if (result.isErr()) {
+      const { message } = result.unwrapErr();
+      const code = errorCodes.get(message);
+      throw new Error(code ? `Error(Contract, #${code}): ${message}` : message);
+    }
+    return { result: result.unwrap() };
+  };
+  return new RegistryTraceRepository({
+    get_trace: async (args) => unwrap(await client.get_trace(args)),
+    trace_verdict: async (args) => unwrap(await client.trace_verdict(args)),
+    traces_by_agent: async (args) => unwrap(await client.traces_by_agent(args)),
+    traces_by_market: async (args) => unwrap(await client.traces_by_market(args)),
+    traces_by_market_action: async ({ action, ...args }) => {
+      const contractAction = action.tag === "Other" ? action : { tag: action.tag, values: undefined };
+      return unwrap(await client.traces_by_market_action({ ...args, action: contractAction }));
+    },
+    market_trace_count: (args) => client.market_trace_count(args),
+    market_trace_at: async (args) => unwrap(await client.market_trace_at(args)),
+  });
 }

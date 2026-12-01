@@ -22,6 +22,7 @@ import { RegistryTraceRepository } from "./registry-trace-repository.js";
 import { loadReceiptSigner } from "./receipt-keys.js";
 import { verifyReceipt } from "./receipt.js";
 import { testKey } from "./receipt-vectors.js";
+import { buildRepository } from "./server.js";
 const bytes = Buffer.from('{"reason":"fixture"}');
 const hash = createHash("sha256").update(bytes).digest("hex");
 const destination = Keypair.random().publicKey();
@@ -37,16 +38,19 @@ function tx(network: string, expired = false) {
     .toXDR();
 }
 function signature(
-  accepted: PaymentRequirements,
-  transaction = tx(accepted.network),
+  accepted: PaymentRequirements | undefined,
+  transaction?: string,
 ) {
+  assert.ok(accepted, "the challenge must include a payment requirement");
   return Buffer.from(
-    JSON.stringify({ x402Version: 2, accepted, payload: { transaction } }),
+    JSON.stringify({ x402Version: 2, accepted, payload: { transaction: transaction ?? tx(accepted.network) } }),
   ).toString("base64");
 }
 function requirements(r: request.Response): PaymentRequirements[] {
+  const header = r.headers["payment-required"];
+  assert.ok(header, "expected a payment-required challenge");
   return JSON.parse(
-    Buffer.from(r.headers["payment-required"], "base64").toString(),
+    Buffer.from(header, "base64").toString(),
   ).accepts;
 }
 const quietLogger = createLogger();
@@ -299,7 +303,7 @@ test("duplicate/invalid config and timeout budgets rejected synchronously", asyn
       () =>
         createTraceApi({
           ...f.options,
-          networks: [f.options.networks[0], f.options.networks[0]],
+          networks: [f.options.networks[0]!, f.options.networks[0]!],
         }),
       /Duplicate/,
     );
@@ -307,7 +311,7 @@ test("duplicate/invalid config and timeout budgets rejected synchronously", asyn
       () =>
         createTraceApi({
           ...f.options,
-          networks: [{ ...f.options.networks[0], payTo: "invalid" }],
+          networks: [{ ...f.options.networks[0]!, payTo: "invalid" }],
         }),
       /payTo/,
     );
@@ -323,18 +327,18 @@ test("strict startup fails; degraded startup drops unreachable networks; single-
   const f = await fixture();
   try {
     const dead = {
-      ...f.options.networks[1],
+      ...f.options.networks[1]!,
       facilitatorUrl: "http://127.0.0.1:1",
     };
     const strict = createTraceApi({
       ...f.options,
-      networks: [f.options.networks[0], dead],
+      networks: [f.options.networks[0]!, dead],
       facilitatorTimeoutMs: 30,
     });
     await assert.rejects(strict.locals.ready);
     const degraded = createTraceApi({
       ...f.options,
-      networks: [f.options.networks[0], dead],
+      networks: [f.options.networks[0]!, dead],
       facilitatorTimeoutMs: 30,
       requireAllNetworks: false,
     });
@@ -616,11 +620,73 @@ test("#299: KeyCompromised trace returns 410 before any payment is verified", as
     assert.equal(r.status, 410);
     assert.deepEqual(r.body, {
       error: "trace_not_valid",
-      verdict: { tag: "KeyCompromised", values: [1n] },
+      verdict: { tag: "KeyCompromised", values: ["1"] },
     });
     // No facilitator calls should have happened.
     assert.equal(f.a.calls.filter((c) => c.kind !== "supported").length, 0);
     assert.equal(f.b.calls.filter((c) => c.kind !== "supported").length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("registry bootstrap wires lookup, verdict and metadata-only listing; JSON disables listing", async () => {
+  const registry = new RegistryTraceRepository({
+    async get_trace() {
+      return { result: {
+        market_id: 7n, agent: "GAGENT", action: { tag: "Buy" },
+        trace_hash: Buffer.from(hash, "hex"), ipfs_cid: "fixture", published_at: 1n,
+      } };
+    },
+    async traces_by_market_action({ action }) {
+      assert.deepEqual(action, { tag: "Buy" });
+      return { result: { entries: [{ trace_id: 1n, trace: (await this.get_trace({ trace_id: 1n })).result }], next: 1n, total: 1n } };
+    },
+  });
+  const built = await buildRepository({ REASONING_REGISTRY_CONTRACT_ID: "test-contract" }, async () => registry);
+  assert.equal(built.registryRepository, registry);
+  const f = await fixture(built);
+  try {
+    const listing = await request(f.app).get("/traces?market=7&action=buy&order=asc");
+    assert.equal(listing.status, 200);
+    assert.equal(listing.body.items[0].traceId, "1");
+    assert.equal("ipfsCid" in listing.body.items[0], false);
+    assert.equal((await request(f.app).get("/traces?market=7&action=Other:bad-symbol")).status, 400);
+    assert.equal((await request(f.app).get("/traces?market=abc")).status, 400);
+    const fallback = await buildRepository({ TRACE_RECORDS_JSON: "[]" });
+    const app = createTraceApi({
+      ...fallback, networks: [], paymentsDisabled: true,
+      ipfsGateway: f.options.ipfsGateway, price: f.options.price, logger: quietLogger,
+    });
+    assert.equal((await request(app).get("/traces?market=7")).status, 404);
+    assert.equal((await request(app).get("/traces/missing")).status, 404);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a trace flagged after a payment challenge never reaches settlement", async () => {
+  let flagged = false;
+  const registry = new RegistryTraceRepository({
+    async get_trace() {
+      return { result: {
+        market_id: 7n, agent: "GAGENT", action: { tag: "Buy" },
+        trace_hash: Buffer.from(hash, "hex"), ipfs_cid: "fixture", published_at: 1n,
+      } };
+    },
+    async trace_verdict() {
+      return { result: flagged ? { tag: "Flagged", values: ["review"] } : { tag: "Valid" } };
+    },
+  });
+  const f = await fixture({ repository: registry, registryRepository: registry });
+  try {
+    const [accepted] = requirements(await request(f.app).get("/traces/1"));
+    flagged = true;
+    const paid = await request(f.app).get("/traces/1").set("PAYMENT-SIGNATURE", signature(accepted));
+    assert.equal(paid.status, 409);
+    assert.equal(paid.body.error, "trace-flagged");
+    assert.equal(f.a.calls.some(({ kind }) => kind === "settle"), false);
+    assert.equal(f.b.calls.some(({ kind }) => kind === "settle"), false);
   } finally {
     await f.close();
   }
@@ -737,6 +803,10 @@ test("client abort before finish leaves the entry settled; the sweeper refunds i
   } finally {
     Date.now = realNow;
     server?.close();
+    await f.close();
+  }
+});
+
 // ── #328 observability ────────────────────────────────────────────────────
 
 function captureLogger() {
@@ -932,6 +1002,10 @@ test("replay after expiry works inside the redelivery window and records deliver
   } finally {
     Date.now = realNow;
     server?.close();
+    await f.close();
+  }
+});
+
 test("payment stages are counted; replay counts deliver/replay, not settle", async () => {
   const f = await fixture();
   try {
@@ -1093,6 +1167,11 @@ test("admin refunds API lists, approves and rejects reviewed refunds", async () 
     assert.equal(p.body.state, "refund_failed");
     assert.ok(p.body.refundId);
     assert.ok(!("responseBody" in p.body));
+  } finally {
+    await f.close();
+  }
+});
+
 test("two concurrent requests with the same payment persist one receipt", async () => {
   const receiptSigner = await signerFor();
   const f = await fixture({ receiptSigner });

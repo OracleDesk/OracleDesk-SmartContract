@@ -160,6 +160,7 @@ test("undelivered settled payment past the window is auto-refunded with a signed
   assert.equal(e.state, "refunded");
   assert.equal(f.stub.sent.length, 1);
   const tx = f.stub.sent[0];
+  assert.ok(tx);
   assert.equal(e.refundTx, tx.hash().toString("hex"));
   assert.equal(tx.networkPassphrase, Networks.TESTNET);
   assert.equal(tx.source, refundKey.publicKey());
@@ -208,7 +209,7 @@ test("window cap defers further refunds to review", async (t) => {
   assert.equal(states.filter((e) => e.state === "refunded").length, 5);
   const parked = states.filter((e) => e.state === "refund_pending");
   assert.equal(parked.length, 1);
-  assert.equal(parked[0].refundReview, true);
+  assert.equal(parked[0]!.refundReview, true);
   assert.ok(f.logs.some((l) => l.event === "x402_refund_cap_reached"));
 });
 
@@ -268,8 +269,8 @@ test("crash after persisting the XDR resumes by hash without a second send", asy
   assert.equal((await g.ledger.get("q"))!.state, "refunded");
   assert.equal(g.stub.sent.length, 2);
   assert.notEqual(
-    g.stub.sent[0].sequence,
-    g.stub.sent[1].sequence,
+    g.stub.sent[0]!.sequence,
+    g.stub.sent[1]!.sequence,
     "rebuilt with a fresh sequence number",
   );
 });
@@ -308,9 +309,9 @@ test("contract payer (C...) receives the SEP-41 transfer", async (t) => {
   f.ledger["entries"].get("p")!.updatedAt = 0;
   await f.sweep();
   assert.equal((await f.ledger.get("p"))!.state, "refunded");
-  const op = f.stub.sent[0].operations[0] as { func: xdr.HostFunction };
+  const op = f.stub.sent[0]!.operations[0] as { func: xdr.HostFunction };
   const args = op.func.invokeContract().args();
-  const to = args[1].address();
+  const to = args[1]!.address();
   assert.equal(to.switch().name, "scAddressTypeContract");
   assert.equal(
     StrKey.encodeContract(to.contractId() as unknown as Buffer),

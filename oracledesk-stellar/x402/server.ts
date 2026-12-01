@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { pathToFileURL } from "node:url";
 import { rpc } from "@stellar/stellar-sdk";
 import { MemoryPaymentLedger, SqlitePaymentLedger } from "./payment-ledger.js";
 import {
@@ -7,9 +8,11 @@ import {
   type TraceListRepository,
   type TraceRecord,
   type TraceRepository,
-  type TraceListRepository,
 } from "./trace-api.js";
-import { createRegistryTraceRepository } from "./registry-trace-repository.js";
+import { createRegistryTraceRepository, type RegistryTraceRepository } from "./registry-trace-repository.js";
+import { logger } from "./logger.js";
+import { createMetrics, startMetricsServer } from "./metrics.js";
+import { receiptSignerFromEnv } from "./receipt-keys.js";
 import {
   RefundExecutor,
   refundPolicyFromEnv,
@@ -30,29 +33,32 @@ interface BuiltRepository {
   registryRepository?: RegistryTraceRepository;
 }
 
-async function buildRepository(): Promise<BuiltRepository> {
-  const contractId = process.env.REASONING_REGISTRY_CONTRACT_ID;
+export async function buildRepository(
+  env = process.env,
+  createRegistry = createRegistryTraceRepository,
+): Promise<BuiltRepository> {
+  const contractId = env.REASONING_REGISTRY_CONTRACT_ID;
   if (contractId) {
     logger.info(
-      { event: "x402_repository", source: "reasoning-registry", contractId },
+      { event: "x402_repository", source: "reasoning-registry", contractId, listing: true },
       "reading traces from reasoning-registry",
     );
-    const repository = await createRegistryTraceRepository({
+    const repository = await createRegistry({
       contractId,
       rpcUrl:
-        process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org",
+        env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org",
       networkPassphrase:
-        process.env.STELLAR_NETWORK_PASSPHRASE ??
+        env.STELLAR_NETWORK_PASSPHRASE ??
         "Test SDF Network ; September 2015",
     });
-    return { repository, listRepository: repository };
+    return { repository, listRepository: repository, registryRepository: repository };
   }
   logger.warn(
-    { event: "x402_repository", source: "TRACE_RECORDS_JSON" },
+    { event: "x402_repository", source: "TRACE_RECORDS_JSON", listing: false },
     "REASONING_REGISTRY_CONTRACT_ID not set; falling back to TRACE_RECORDS_JSON",
   );
   const records = JSON.parse(
-    process.env.TRACE_RECORDS_JSON ?? "[]",
+    env.TRACE_RECORDS_JSON ?? "[]",
   ) as TraceRecord[];
   return {
     repository: new MapTraceRepository(
@@ -148,6 +154,7 @@ async function main() {
     countByState: () => ledger.countByState(),
     defaultMetrics: true,
   });
+  const paymentsDisabled = process.env.PAYMENTS_DISABLED === "1";
   const app = createTraceApi({
     logger,
     metrics,
@@ -166,8 +173,8 @@ async function main() {
     facilitatorTimeoutMs: Number(
       process.env.X402_FACILITATOR_TIMEOUT_MS ?? 5000,
     ),
-    ...(await buildRepository()),
     ...built,
+    paymentsDisabled,
     ipfsGateway: process.env.IPFS_GATEWAY_URL ?? "https://ipfs.io/ipfs",
     price: process.env.TRACE_PRICE_USDC ?? "0.01",
     networks,
@@ -188,9 +195,12 @@ async function main() {
     "x402 networks ready",
   );
   const port = Number(process.env.PORT ?? 3001);
-  const server = app.listen(port, () => {
+  const onListen = () => {
     logger.info({ event: "x402_listening", port }, "x402 trace API listening");
-  });
+  };
+  const server = paymentsDisabled
+    ? app.listen(port, "127.0.0.1", onListen)
+    : app.listen(port, onListen);
   let sweeping = false;
   const sweeper = refundExecutor
     ? setInterval(() => {
@@ -227,7 +237,9 @@ async function main() {
     });
 }
 
-main().catch((err) => {
-  logger.fatal({ err }, "x402 startup failed");
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    logger.fatal({ err }, "x402 startup failed");
+    process.exit(1);
+  });
+}

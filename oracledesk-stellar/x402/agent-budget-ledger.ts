@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { KeyPair } from "@stellar/stellar-sdk";
+import type { Keypair } from "@stellar/stellar-sdk";
 
 export interface BudgetAllowance {
   dailyCapUstdc: bigint;
@@ -30,7 +30,7 @@ export interface PaidInputRecord {
 
 export class AgentBudgetLedger {
   private state: Map<string, AgentBudgetState> = new Map();
-  private spendingKey?: KeyPair;
+  private spendingKey?: Keypair;
   private paidInputs: Map<string, PaidInputRecord> = new Map();
 
   constructor(
@@ -38,7 +38,7 @@ export class AgentBudgetLedger {
     private readonly rpcUrl: string,
   ) {}
 
-  setSpendingKey(key: KeyPair): void {
+  setSpendingKey(key: Keypair): void {
     this.spendingKey = key;
   }
 
@@ -197,7 +197,7 @@ export class AgentBudgetLedger {
 
       const data = await response.json();
       // Verify allowance from contract state
-      if (!data.result) {
+      if (!data || typeof data !== "object" || !("result" in data) || !data.result) {
         throw new Error("allowance not found on-chain");
       }
     } catch (err) {

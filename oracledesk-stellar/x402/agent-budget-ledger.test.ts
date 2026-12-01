@@ -81,7 +81,7 @@ test("AgentBudgetLedger records paid inputs", () => {
 
   const inputs = ledger.getPaidInputs();
   assert.equal(inputs.length, 1);
-  assert.equal(inputs[0].source, "signal-provider.example.com");
+  assert.equal(inputs[0]!.source, "signal-provider.example.com");
 });
 
 test("AgentBudgetLedger fetches entries", async () => {
@@ -101,6 +101,6 @@ test("AgentBudgetLedger fetches entries", async () => {
 
   const entries = ledger.getEntries("GCLIENT123");
   assert.equal(entries.length, 1);
-  assert.equal(entries[0].traceId, "trace-1");
-  assert.equal(entries[0].costUstdc, 50000n);
+  assert.equal(entries[0]!.traceId, "trace-1");
+  assert.equal(entries[0]!.costUstdc, 50000n);
 });
