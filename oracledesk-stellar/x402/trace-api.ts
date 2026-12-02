@@ -43,7 +43,7 @@ import {
   decide,
   type VerdictPolicy,
 } from "./verdict-policy.js";
-import type { RegistryTraceRepository } from "./registry-trace-repository.js";
+import { parseAction, type RegistryTraceRepository } from "./registry-trace-repository.js";
 import type { Logger } from "pino";
 import { createHttpLogger, logger as defaultLogger } from "./logger.js";
 import {
@@ -138,12 +138,21 @@ export interface TraceApiOptions {
   quote?: (traceId: string) => string;
   listCacheSize?: number;
   paymentsDisabled?: boolean;
+  /**
+   * Seconds after settlement during which the same payment can re-download
+   * the trace, even past the payment's own `expiresAt`
+   * (`X402_REDELIVERY_WINDOW_SECS`, default 900). Afterwards an undelivered
+   * payment is refunded (refunds.ts).
+   */
+  redeliveryWindowSecs?: number;
+  /** #328: structured logger; defaults to the shared redacting pino logger. */
+  logger?: Logger;
+  /** #328: Prometheus metrics; a private registry is created when omitted. */
+  metrics?: X402Metrics;
+  /** #330: when set, every settled payment gets a signed delivery receipt. */
+  receiptSigner?: ReceiptSigner;
 }
 
-const ACTION_LABELS = new Set([
-  "create_market", "propose_market", "buy", "sell", "skip", "redeem",
-  "claim_remainder", "resolve",
-]);
 function queryDigest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -168,19 +177,6 @@ function parseMarket(value: unknown): string | undefined {
 }
 function parseAgent(value: unknown): string | undefined {
   return typeof value === "string" && /^G[A-Z2-7]+$/.test(value) ? value : undefined;
-  /**
-   * Seconds after settlement during which the same payment can re-download
-   * the trace, even past the payment's own `expiresAt`
-   * (`X402_REDELIVERY_WINDOW_SECS`, default 900). Afterwards an undelivered
-   * payment is refunded (refunds.ts).
-   */
-  redeliveryWindowSecs?: number;
-  /** #328: structured logger; defaults to the shared redacting pino logger. */
-  logger?: Logger;
-  /** #328: Prometheus metrics; a private registry is created when omitted. */
-  metrics?: X402Metrics;
-  /** #330: when set, every settled payment gets a signed delivery receipt. */
-  receiptSigner?: ReceiptSigner;
 }
 
 const REFUNDED_STATES = new Set(["refund_pending", "refunding", "refunded"]);
@@ -360,6 +356,8 @@ function instrumentLedger(inner: PaymentLedger, metrics: X402Metrics): PaymentLe
     claim: (e) => inner.claim(e),
     get: (id) => inner.get(id),
     reconcileStuck: (ms) => inner.reconcileStuck(ms),
+    listByState: (states, ms, limit) => inner.listByState(states, ms, limit),
+    refunds: inner.refunds,
     countByState: () => inner.countByState(),
     close: () => inner.close(),
     transition: (id, from, to, patch) =>
@@ -403,7 +401,7 @@ function samePurchase(e: PaymentEntry, p: PaymentPayload, traceId: string) {
 /** SDK 2.26.0 contract: ExpressAdapter + processHTTPRequest verifies; processSettlement settles.
  * No stock buffering middleware is installed: the prepared response stays private until settlement succeeds. */
 export function createTraceApi(options: TraceApiOptions): Express {
-  if (!options.networks.length)
+  if (!options.paymentsDisabled && !options.networks.length)
     throw new Error("At least one x402 Stellar payment network is required");
   if (
     new Set(options.networks.map((n) => n.network)).size !==
@@ -425,7 +423,6 @@ export function createTraceApi(options: TraceApiOptions): Express {
     throw new Error(
       "traceLoadTimeoutMs must be positive and below half maxTimeoutSeconds",
     );
-  const ledger = options.ledger ?? new MemoryPaymentLedger();
   const redeliveryWindowMs = (options.redeliveryWindowSecs ?? 900) * 1000;
   if (!Number.isFinite(redeliveryWindowMs) || redeliveryWindowMs < 0)
     throw new Error("redeliveryWindowSecs must be a non-negative number");
@@ -534,7 +531,8 @@ export function createTraceApi(options: TraceApiOptions): Express {
     ).flat();
     return { http, resource, allowed };
   }
-  const ready = initialize();
+  const ready = options.paymentsDisabled ? Promise.resolve(undefined) : initialize();
+  if (options.paymentsDisabled) app.locals.networks = [];
   // Attach a rejection handler immediately, while preserving rejection for the startup caller.
   void ready.catch(() => {});
   app.locals.ready = ready;
@@ -545,8 +543,9 @@ export function createTraceApi(options: TraceApiOptions): Express {
     }
     const market = req.query.market;
     const agent = req.query.agent;
-    const action = req.query.action;
-    if ((market === undefined) === (agent === undefined) || (action !== undefined && market === undefined)) {
+    const rawAction = req.query.action;
+    const action = typeof rawAction === "string" ? rawAction : undefined;
+    if ((market === undefined) === (agent === undefined) || (rawAction !== undefined && market === undefined)) {
       res.status(400).json({ error: "Exactly one of market or agent is required; action requires market" });
       return;
     }
@@ -556,9 +555,13 @@ export function createTraceApi(options: TraceApiOptions): Express {
       res.status(400).json({ error: "Invalid market or agent" });
       return;
     }
-    if (action !== undefined && (typeof action !== "string" || (!ACTION_LABELS.has(action) && !action.startsWith("other:")))) {
-      res.status(400).json({ error: "Invalid action" });
-      return;
+    if (rawAction !== undefined) {
+      try {
+        parseAction(action ?? "");
+      } catch {
+        res.status(400).json({ error: "Invalid action" });
+        return;
+      }
     }
     const order = req.query.order === undefined ? "desc" : req.query.order;
     if (order !== "asc" && order !== "desc") {
@@ -582,8 +585,9 @@ export function createTraceApi(options: TraceApiOptions): Express {
     let start = cursor ? BigInt(cursor.next) : 0n;
     let anchorTotal = cursor ? BigInt(cursor.anchorTotal) : undefined;
     try {
-      const ledgerNumber = options.ledgerSequence
-        ? await options.ledgerSequence(options.networks[0].network)
+      const listingNetwork = options.networks[0]?.network;
+      const ledgerNumber = options.ledgerSequence && listingNetwork
+        ? await options.ledgerSequence(listingNetwork)
         : 0;
       const loadPage = (at: bigint) => {
         if (marketId !== undefined && action !== undefined)
@@ -728,7 +732,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
       | undefined;
     const traceId = String(req.params.traceId);
     function deliver(entry: PaymentEntry, replay: boolean) {
-      res.on("finish", () => {
+      if (!replay) res.on("finish", () => {
         void ledger
           .transition(entry.paymentId, ["settled", "delivered"], "delivered")
           .catch((err) =>
@@ -750,7 +754,21 @@ export function createTraceApi(options: TraceApiOptions): Express {
         .send(body);
     }
     try {
-      const { http, resource, allowed } = await ready;
+      const payment = await ready;
+      if (!payment) {
+        const trace = await loadVerifiedTrace(options, metrics, traceId, AbortSignal.timeout(loadTimeout));
+        if (!trace) {
+          fail(res, "trace_not_found");
+          return;
+        }
+        if (trace.record.verdict && trace.record.verdict.tag !== "Valid") {
+          res.status(409).json({ error: "trace_not_valid", verdict: trace.record.verdict.tag });
+          return;
+        }
+        res.json({ traceId, traceHash: trace.record.traceHash, content: trace.content });
+        return;
+      }
+      const { http, resource, allowed } = payment;
       const header = req.get("payment-signature") ?? req.get("x-payment");
       let payload: PaymentPayload | undefined;
       let existing: PaymentEntry | undefined;
@@ -772,30 +790,11 @@ export function createTraceApi(options: TraceApiOptions): Express {
           network: metrics.networkLabel(network),
         });
         const identity = paymentIdentity(payload);
-        if (identity.maxLedger !== undefined) {
-          if (
-            !options.ledgerSequence ||
-            (await options.ledgerSequence(payload.accepted.network)) >=
-              identity.maxLedger
-          ) {
-            fail(res, "payment_expired", {
-              message: "Payment ledger bounds expired or unavailable",
-            });
-            return;
-          }
-        }
         existing = await ledger.get(paymentId);
         if (existing && !samePurchase(existing, payload, traceId)) {
           fail(res, "payment_conflict", {
             message: "Payment already bound to another purchase",
           });
-          return;
-        }
-        if (
-          (existing?.expiresAt ?? paymentIdentity(payload).expiresAt) <=
-          Date.now()
-        ) {
-          fail(res, "payment_expired");
           return;
         }
         if (existing) {
@@ -864,13 +863,13 @@ export function createTraceApi(options: TraceApiOptions): Express {
               });
               return;
             }
-            send(claimed);
+            existing = claimed;
             stage = "deliver";
             if (signer && !existing.receipt) {
               // #330: settled before receipts existed. Backfill once, from the
               // stored settlement; the flag is not part of the signed fields.
               const settledAt =
-                existing.settledAt ?? Math.floor(existing.updatedAt / 1000);
+                Math.floor((existing.settledAt ?? existing.updatedAt) / 1000);
               const receipt = await issueReceipt(
                 existing,
                 existing.settlementTx,
@@ -884,7 +883,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
                   existing.paymentId,
                   [existing.state],
                   existing.state,
-                  { receipt, settledAt, receiptBackfilled: true },
+                  { receipt, receiptBackfilled: true },
                 );
                 plog.info({ event: "x402_receipt_backfilled" }, "x402 receipt backfilled");
               }
@@ -902,7 +901,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
         // Only a new payment is subject to its authorization expiry and
         // ledger bounds; a settled one is replayed by `settledAt` above.
         if (identity.expiresAt <= Date.now()) {
-          res.status(402).json({ error: "Payment expired" });
+          fail(res, "payment_expired");
           return;
         }
         if (identity.maxLedger !== undefined) {
@@ -911,9 +910,9 @@ export function createTraceApi(options: TraceApiOptions): Express {
             (await options.ledgerSequence(payload.accepted.network)) >=
               identity.maxLedger
           ) {
-            res
-              .status(402)
-              .json({ error: "Payment ledger bounds expired or unavailable" });
+            fail(res, "payment_expired", {
+              message: "Payment ledger bounds expired or unavailable",
+            });
             return;
           }
         }
@@ -941,6 +940,17 @@ export function createTraceApi(options: TraceApiOptions): Express {
       if (!prepared) {
         metrics.observeStage("prepare", "error", network, since(prepareStart));
         fail(res, "trace_not_found");
+        return;
+      }
+
+      if (prepared.record.verdict && prepared.record.verdict.tag !== "Valid") {
+        metrics.observeError("verdict_refused");
+        const { tag, values } = prepared.record.verdict;
+        const status = tag === "Flagged" || tag === "HashMismatch" ? 409 : 410;
+        res.status(status).json({
+          error: tag === "Flagged" ? "trace-flagged" : tag === "HashMismatch" ? "hash-mismatch" : "trace_not_valid",
+          verdict: { tag, ...(values ? { values: values.map(String) } : {}) },
+        });
         return;
       }
 
@@ -973,15 +983,6 @@ export function createTraceApi(options: TraceApiOptions): Express {
       }
       // ── End verdict enforcement ─────────────────────────────────────────
 
-      // #299: refuse to serve traces whose verdict is anything other than Valid,
-      // before any payment is verified or settled.
-      if (prepared.record.verdict && prepared.record.verdict.tag !== "Valid") {
-        metrics.observeError("verdict_refused");
-        res
-          .status(410)
-          .json({ error: "trace_not_valid", verdict: prepared.record.verdict });
-        return;
-      }
       const body = JSON.stringify({
         traceId: prepared.record.traceId,
         traceHash: prepared.record.traceHash,
@@ -1149,14 +1150,14 @@ export function createTraceApi(options: TraceApiOptions): Express {
       metrics.observeStage("settle", "ok", network, settleMs / 1000);
       // #330: the receipt is computed before, and persisted by, the single
       // settling → settled CAS. A replica that loses the CAS discards it.
-      const settledAt = Math.floor(Date.now() / 1000);
+      const settledAt = Date.now();
       const claimed = await ledger.get(paymentId);
       const receipt = claimed
         ? await issueReceipt(
             claimed,
             s.transaction,
             s.payer,
-            settledAt,
+            Math.floor(settledAt / 1000),
             verdictAtSale,
             plog,
           )
@@ -1169,7 +1170,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           settlementTx: s.transaction,
           payer: s.payer,
           paymentResponseHeader: responseHeader,
-          settledAt: Date.now(),
+          settledAt,
           receipt,
         },
       );
@@ -1185,28 +1186,11 @@ export function createTraceApi(options: TraceApiOptions): Express {
               : "";
         res.set("X-Trace-Verdict", `${tag}${reason}`);
       }
-      deliver(entry);
-      /** First delivery: recorded only once the response actually finished,
-       * so a client abort leaves the entry `settled` (redeliverable, then
-       * refundable). */
-      function deliver(entry: PaymentEntry) {
-        res.on("finish", () => {
-          void ledger
-            .transition(entry.paymentId, ["settled", "delivered"], "delivered")
-            .catch((error) =>
-              console.error("Payment delivery record failed", error),
-            );
-        });
-        send(entry);
-      }
-      function send(entry: PaymentEntry) {
-        res
-          .set("PAYMENT-RESPONSE", entry.paymentResponseHeader!)
-          .set("Cache-Control", "private, no-store")
-          .status(200)
-          .type("application/json")
-          .send(entry.responseBody);
-      }
+      deliver(entry, false);
+      plog.info(
+        { stage: "delivered", verifyMs, settleMs, bytes: prepared.bytes.byteLength },
+        "x402 trace delivered",
+      );
     } catch (error) {
       if (verified)
         await verified.cancellationDispatcher

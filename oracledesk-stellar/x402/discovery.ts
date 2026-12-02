@@ -113,9 +113,10 @@ export function parseCursorKeys(value = process.env.X402_CURSOR_KEYS): CursorKey
     if (!kid || !encoded) throw new Error("X402_CURSOR_KEYS entries must be kid:base64");
     return { kid, secret: Buffer.from(encoded, "base64").toString("utf8") };
   });
-  if (!parsed.length) return undefined;
+  const [current] = parsed;
+  if (!current) return undefined;
   return {
-    current: parsed[0],
+    current,
     verify: Object.fromEntries(parsed.map((key) => [key.kid, key.secret])),
   };
 }

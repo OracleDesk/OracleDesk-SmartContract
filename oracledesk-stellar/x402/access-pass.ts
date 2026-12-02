@@ -65,13 +65,13 @@ export class PassVerifier {
   verify(token: string, now: number = Date.now()): PassClaims | PassError {
     try {
       const parts = token.split(".");
-      if (parts.length !== 3) {
+      const [headerB64, claimsB64, sigB64] = parts;
+      if (parts.length !== 3 || !headerB64 || !claimsB64 || !sigB64) {
         const err = new Error("Invalid token format") as PassError;
         err.code = "INVALID_FORMAT";
         return err;
       }
 
-      const [headerB64, claimsB64, sigB64] = parts;
       const header = JSON.parse(Buffer.from(headerB64, "base64url").toString());
       const claims: PassClaims = JSON.parse(Buffer.from(claimsB64, "base64url").toString());
       const sig = Buffer.from(sigB64, "base64url");

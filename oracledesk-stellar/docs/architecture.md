@@ -1424,6 +1424,19 @@ Known limits: the void payout rounds down, so one unit of dust per void can stay
 
 ### x402 payment preparation, settlement and replay
 
+Set `REASONING_REGISTRY_CONTRACT_ID` to enable the unpaid `GET /traces` metadata
+listing. `STELLAR_RPC_URL` and `STELLAR_NETWORK_PASSPHRASE` select the registry's
+network. The `TRACE_RECORDS_JSON` fallback does not serve listing routes.
+The metadata listing does not expose IPFS CIDs.
+
+The optional shared-store adapter uses `X402_STORE=memory` by default.
+Callers can opt into `X402_STORE=redis` with `REDIS_URL` and the optional
+`ioredis` dependency. These settings are separate from `X402_LEDGER`; the
+shared-store adapter is not used by the current server bootstrap.
+
+For a standalone clean install under `x402/`, use `npm ci --workspaces=false`
+to select the service's lockfile rather than the parent npm workspace.
+
 One HTTP resource server advertises all effective Stellar networks. Each
 facilitator client is scoped to its configured network even if `/supported`
 advertises others; API keys never cross those scopes. Startup defaults to

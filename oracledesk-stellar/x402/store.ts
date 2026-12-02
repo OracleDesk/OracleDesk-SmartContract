@@ -101,24 +101,48 @@ export class MemoryStore implements SharedStore {
   }
 }
 
+interface RedisLike {
+  connect(): Promise<void>;
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, ...args: (string | number)[]): Promise<"OK" | number | null>;
+  eval(script: string, numKeys: number, ...args: string[]): Promise<number | null>;
+  quit(): Promise<unknown>;
+}
+
+interface RedisModule {
+  default: new (url: string, options: {
+    maxRetriesPerRequest: number;
+    enableOfflineQueue: boolean;
+    lazyConnect: boolean;
+  }) => RedisLike;
+}
+
+export class StoreUnavailableError extends Error {
+  override name = "StoreUnavailableError";
+}
+
 /**
  * RedisStore using ioredis. Uses Lua scripts for atomic CAS, release and renew.
  * Requires REDIS_URL env var. Fails fast on connection errors (no silent fallback).
  */
 export class RedisStore implements SharedStore {
-  private redis: any;
+  private constructor(private readonly redis: RedisLike) {}
 
   static async create(redisUrl: string): Promise<RedisStore> {
-    const { default: Redis } = await import("ioredis");
+    const moduleName = "ioredis";
+    let Redis: RedisModule["default"];
+    try {
+      ({ default: Redis } = await import(moduleName) as RedisModule);
+    } catch (error) {
+      throw new StoreUnavailableError("X402_STORE=redis requires ioredis", { cause: error });
+    }
     const redis = new Redis(redisUrl, {
       maxRetriesPerRequest: 1,
       enableOfflineQueue: false,
       lazyConnect: true,
     });
     await redis.connect();
-    const store = new RedisStore();
-    store.redis = redis;
-    return store;
+    return new RedisStore(redis);
   }
 
   async get(key: string): Promise<string | undefined> {
@@ -127,10 +151,10 @@ export class RedisStore implements SharedStore {
   }
 
   async set(key: string, value: string, opts?: { ttlMs?: number; nx?: boolean }): Promise<boolean> {
-    const args: any[] = [key, value];
+    const args: (string | number)[] = [];
     if (opts?.ttlMs) args.push("PX", opts.ttlMs);
     if (opts?.nx) args.push("NX");
-    const result = await this.redis.set(...args);
+    const result = await this.redis.set(key, value, ...args);
     return result === "OK" || result === 1;
   }
 
@@ -164,7 +188,9 @@ export class RedisStore implements SharedStore {
       end
       return v
     `;
-    return await this.redis.eval(lua, 1, key, String(by), String(ttlMs));
+    const result = await this.redis.eval(lua, 1, key, String(by), String(ttlMs));
+    if (result === null) throw new Error("Redis increment returned no result");
+    return result;
   }
 
   async acquire(key: string, ttlMs: number): Promise<Lease | undefined> {

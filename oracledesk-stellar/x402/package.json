@@ -33,6 +33,9 @@
     "tsx": "^4.22.0",
     "typescript": "^5.8.3"
   },
+  "optionalDependencies": {
+    "ioredis": "^5.8.2"
+  },
   "engines": {
     "node": ">=22"
   }

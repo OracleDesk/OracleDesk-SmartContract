@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { verifyBatchTraceProof } from "../agents/core/merkle.js";
+import { verifyBatchTraceProof, verifyInclusion, type BatchTraceProof } from "../agents/core/merkle.js";
 export type { BatchTraceProof, TraceLeafV2 } from "../agents/core/merkle.js";
 
 export type TraceVerdict =
@@ -66,6 +66,7 @@ export function parseTraceLocator(raw: string): TraceLocator {
 
   if (/^[Qm]/.test(trimmed) || /^bafy/.test(trimmed) || /^ba[a-z2-7]+/.test(trimmed)) {
     const [cidPart, ...pathParts] = trimmed.split("/").filter((s) => s);
+    if (!cidPart) return { kind: "unsupported", reason: "empty CID" };
     return { kind: "ipfs", cid: cidPart, path: pathParts };
   }
 
@@ -122,14 +123,14 @@ export function verifyChain(
 
   if (entries.length === 0) return { ok: true, tainted };
 
-  const first = entries[0];
+  const first = entries[0]!;
   if (fromGenesis && (first.seq !== 1n || normalizeHash(first.prevTraceHash) !== GENESIS_HASH)) {
     return { ok: false, reason: "bad-genesis", atSeq: first.seq, tainted };
   }
 
   for (let i = 1; i < entries.length; i += 1) {
-    const prev = entries[i - 1];
-    const cur = entries[i];
+    const prev = entries[i - 1]!;
+    const cur = entries[i]!;
     if (cur.seq !== prev.seq + 1n) {
       return { ok: false, reason: "gap", atSeq: prev.seq + 1n, tainted };
     }
@@ -143,7 +144,7 @@ export function verifyChain(
     for (let i = 0; i < entries.length && i < verdicts.length; i += 1) {
       const v = verdicts[i];
       if (v && v.tag === "KeyCompromised") {
-        tainted.push(entries[i].seq);
+        tainted.push(entries[i]!.seq);
       }
     }
   }
@@ -165,20 +166,31 @@ export interface BatchInclusionResult {
   action: string;
 }
 
-/**
- * Verifies that a trace is included in an on-chain Merkle batch, using the v2
- * leaf encoding that binds agent/market/action/position.
- *
- * The `batchRoot` must come from the on-chain `publish_trace_batch` call;
- * the `batchProof` is produced by `prove_batched_trace`.
- *
- * Returns `verified: false` rather than throwing so callers can handle
- * partial-batch scenarios gracefully.
- */
+/** Verifies an on-chain Merkle v1 proof over a trace hash. */
+export function verifyBatchInclusion(
+  rootHex: string,
+  leafCount: number,
+  traceHashHex: string,
+  index: number,
+  proofHex: readonly string[],
+): boolean;
+/** Verifies a v2 proof, which binds the trace to its agent, market, action and position. */
 export function verifyBatchInclusion(
   batchRoot: string,
   batchProof: BatchTraceProof,
-): BatchInclusionResult {
+): BatchInclusionResult;
+export function verifyBatchInclusion(
+  batchRoot: string,
+  proofOrCount: BatchTraceProof | number,
+  traceHashHex?: string,
+  index?: number,
+  proofHex?: readonly string[],
+): BatchInclusionResult | boolean {
+  if (typeof proofOrCount === "number") {
+    return traceHashHex !== undefined && index !== undefined && proofHex !== undefined &&
+      verifyInclusion(batchRoot, proofOrCount, traceHashHex, index, proofHex);
+  }
+  const batchProof = proofOrCount;
   const normalizedRoot = batchRoot.toLowerCase().replace(/^0x/, "");
   const proofWithRoot = { ...batchProof, root: normalizedRoot };
   const verified = verifyBatchTraceProof(proofWithRoot);

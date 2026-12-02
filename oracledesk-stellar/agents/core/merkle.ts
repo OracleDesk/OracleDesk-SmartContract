@@ -12,7 +12,7 @@
  * - MAX_LEAVES: 4096 (proof length <= 12)
  */
 
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { ReasoningTrace } from "./trace.js";
 
 export const MAX_LEAVES = 4096;
@@ -70,10 +70,10 @@ export function buildTree(traceHashesHex: string[]): MerkleTree {
     const nextLayer: string[] = [];
     for (let i = 0; i < currentLayer.length; i += 2) {
       if (i + 1 < currentLayer.length) {
-        nextLayer.push(hashNode(currentLayer[i], currentLayer[i + 1]));
+        nextLayer.push(hashNode(currentLayer[i]!, currentLayer[i + 1]!));
       } else {
         // Odd node promoted unchanged
-        nextLayer.push(currentLayer[i]);
+        nextLayer.push(currentLayer[i]!);
       }
     }
     layers.push(nextLayer);
@@ -81,7 +81,7 @@ export function buildTree(traceHashesHex: string[]): MerkleTree {
   }
 
   return {
-    root: currentLayer[0],
+    root: currentLayer[0]!,
     leafCount: traceHashesHex.length,
     layers,
   };
@@ -97,17 +97,17 @@ export function proofFor(treeOrHashes: MerkleTree | string[], index: number): st
   let currIdx = index;
 
   for (let l = 0; l < tree.layers.length - 1; l++) {
-    const layer = tree.layers[l];
+    const layer = tree.layers[l]!;
     const currLen = layer.length;
 
     if (currLen % 2 === 1 && currIdx === currLen - 1) {
       // Lone odd node promoted unchanged: no sibling in proof
     } else if (currIdx % 2 === 0) {
       // Sibling is on the right
-      proof.push(layer[currIdx + 1]);
+      proof.push(layer[currIdx + 1]!);
     } else {
       // Sibling is on the left
-      proof.push(layer[currIdx - 1]);
+      proof.push(layer[currIdx - 1]!);
     }
 
     currIdx = Math.floor(currIdx / 2);
@@ -121,13 +121,23 @@ export function verifyInclusion(
   leafCount: number,
   traceHashHex: string,
   index: number,
-  proofHex: string[],
+  proofHex: readonly string[],
 ): boolean {
-  if (leafCount <= 0 || leafCount > MAX_LEAVES) return false;
-  if (index < 0 || index >= leafCount) return false;
-  if (proofHex.length > MAX_PROOF_LEN) return false;
+  const traceHash = cleanHex(traceHashHex);
+  if (!isHash(traceHash)) return false;
+  return verifyProof(rootHex, leafCount, hashLeaf(traceHash), index, proofHex);
+}
 
-  let current = hashLeaf(traceHashHex);
+function isHash(value: string): boolean {
+  return /^[a-f0-9]{64}$/.test(value);
+}
+
+function verifyProof(rootHex: string, leafCount: number, current: string, index: number, proofHex: readonly string[]): boolean {
+  if (!Number.isInteger(leafCount) || leafCount <= 0 || leafCount > MAX_LEAVES) return false;
+  if (!Number.isInteger(index) || index < 0 || index >= leafCount) return false;
+  if (proofHex.length > MAX_PROOF_LEN) return false;
+  const root = cleanHex(rootHex);
+  if (!isHash(root)) return false;
   let currIdx = index;
   let currLen = leafCount;
   let proofIdx = 0;
@@ -136,8 +146,10 @@ export function verifyInclusion(
     if (currLen % 2 === 1 && currIdx === currLen - 1) {
       // Lone odd node promoted without sibling
     } else {
-      if (proofIdx >= proofHex.length) return false;
-      const sibling = proofHex[proofIdx++];
+      const step = proofHex[proofIdx++];
+      if (step === undefined) return false;
+      const sibling = cleanHex(step);
+      if (!isHash(sibling)) return false;
       if (currIdx % 2 === 0) {
         current = hashNode(current, sibling);
       } else {
@@ -149,7 +161,8 @@ export function verifyInclusion(
     currLen = Math.floor((currLen + 1) / 2);
   }
 
-  return proofIdx === proofHex.length && cleanHex(current) === cleanHex(rootHex);
+  return proofIdx === proofHex.length &&
+    timingSafeEqual(Buffer.from(current, "hex"), Buffer.from(root, "hex"));
 }
 
 export interface QueuedBatchTrace {
@@ -282,9 +295,9 @@ export function prove_batched_trace(
     const nextLayer: string[] = [];
     for (let i = 0; i < currentLayer.length; i += 2) {
       if (i + 1 < currentLayer.length) {
-        nextLayer.push(hashNode(currentLayer[i], currentLayer[i + 1]));
+        nextLayer.push(hashNode(currentLayer[i]!, currentLayer[i + 1]!));
       } else {
-        nextLayer.push(currentLayer[i]);
+        nextLayer.push(currentLayer[i]!);
       }
     }
     layers.push(nextLayer);
@@ -292,7 +305,7 @@ export function prove_batched_trace(
   }
 
   const tree: MerkleTree = {
-    root: currentLayer[0],
+    root: currentLayer[0]!,
     leafCount: leaves.length,
     layers,
   };
@@ -301,14 +314,14 @@ export function prove_batched_trace(
   const proof: string[] = [];
   let currIdx = proofIndex;
   for (let l = 0; l < tree.layers.length - 1; l++) {
-    const layer = tree.layers[l];
+    const layer = tree.layers[l]!;
     const currLen = layer.length;
     if (currLen % 2 === 1 && currIdx === currLen - 1) {
       // odd lone node — no sibling
     } else if (currIdx % 2 === 0) {
-      proof.push(layer[currIdx + 1]);
+      proof.push(layer[currIdx + 1]!);
     } else {
-      proof.push(layer[currIdx - 1]);
+      proof.push(layer[currIdx - 1]!);
     }
     currIdx = Math.floor(currIdx / 2);
   }
@@ -319,7 +332,7 @@ export function prove_batched_trace(
       root: tree.root,
       leafCount: tree.leafCount,
       index: proofIndex,
-      leaf: leaves[proofIndex],
+      leaf: leaves[proofIndex]!,
       proof,
     },
   };
@@ -330,30 +343,11 @@ export function prove_batched_trace(
  */
 export function verifyBatchTraceProof(batchProof: BatchTraceProof): boolean {
   const { root, leafCount, index, leaf, proof } = batchProof;
-  if (leafCount <= 0 || leafCount > MAX_LEAVES) return false;
-  if (index < 0 || index >= leafCount) return false;
-  if (proof.length > MAX_PROOF_LEN) return false;
-
-  let current = hashLeafV2(leaf);
-  let currIdx = index;
-  let currLen = leafCount;
-  let proofIdx = 0;
-
-  while (currLen > 1) {
-    if (currLen % 2 === 1 && currIdx === currLen - 1) {
-      // odd lone node
-    } else {
-      if (proofIdx >= proof.length) return false;
-      const sibling = proof[proofIdx++];
-      current = currIdx % 2 === 0
-        ? hashNode(current, sibling)
-        : hashNode(sibling, current);
-    }
-    currIdx = Math.floor(currIdx / 2);
-    currLen = Math.floor((currLen + 1) / 2);
+  try {
+    return verifyProof(root, leafCount, hashLeafV2(leaf), index, proof);
+  } catch {
+    return false;
   }
-
-  return proofIdx === proof.length && cleanHex(current) === cleanHex(root);
 }
 
 export class BatchCollector {

@@ -46,8 +46,8 @@ test("flag event marks recent payments refund_pending", async () => {
   assert.equal(result.processed, 1);
   assert.equal(result.cursor, 100);
   const payments = paymentStore.getPayments();
-  assert.equal(payments[0].state, "refund_pending");
-  assert.ok(payments[0].refundReason?.includes("Flagged"));
+  assert.equal(payments[0]!.state, "refund_pending");
+  assert.ok(payments[0]!.refundReason?.includes("Flagged"));
 });
 
 test("flag event outside window is ignored", async () => {
@@ -73,7 +73,7 @@ test("flag event outside window is ignored", async () => {
 
   assert.equal(result.processed, 0);
   const payments = paymentStore.getPayments();
-  assert.equal(payments[0].state, "settled"); // unchanged
+  assert.equal(payments[0]!.state, "settled"); // unchanged
 });
 
 test("agent revoked event marks recent payments refund_pending", async () => {
@@ -104,8 +104,8 @@ test("agent revoked event marks recent payments refund_pending", async () => {
   });
 
   const payments = paymentStore.getPayments();
-  assert.equal(payments[0].state, "refund_pending");
-  assert.ok(payments[0].refundReason?.includes("AgentRevokedAfter"));
+  assert.equal(payments[0]!.state, "refund_pending");
+  assert.ok(payments[0]!.refundReason?.includes("AgentRevokedAfter"));
 });
 
 test("cursor is persisted across restarts", async () => {

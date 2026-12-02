@@ -51,7 +51,7 @@ export interface PaymentEntry {
   traceBytes?: string;
   requirementsKey?: string;
   error?: string;
-  /** When the payment reached `settled`; starts the redelivery window. */
+  /** Unix milliseconds when settlement was recorded; starts the redelivery window. */
   settledAt?: number;
   refundId?: string;
   /** Hash of the confirmed refund transaction. */
@@ -62,8 +62,6 @@ export interface PaymentEntry {
   refundReview?: boolean;
   reconciledAt?: number;
   reconcileReason?: string;
-  /** #330: issuing server's clock (unix secs) when settlement was recorded. */
-  settledAt?: number;
   /** #330: signed `oracledesk-x402-receipt-v1`, issued once in the settled CAS. */
   receipt?: string;
   /** #330: receipt issued lazily on replay for a pre-receipt settlement. */
@@ -280,6 +278,7 @@ export class MemoryPaymentLedger implements PaymentLedger {
       .sort((a, b) => a.updatedAt - b.updatedAt)
       .slice(0, limit)
       .map((e) => structuredClone(e));
+  }
   async countByState() {
     const counts: Partial<Record<PaymentState, number>> = {};
     for (const e of this.entries.values())
@@ -296,20 +295,35 @@ export class SqlitePaymentLedger implements PaymentLedger {
   readonly refunds: RefundStore;
   constructor(path: string) {
     this.db = new Database(path);
-    if (path !== ":memory:") chmodSync(path, 0o600);
-    this.db.pragma("journal_mode = WAL");
-    this.db.pragma("synchronous = FULL");
-    this.db
-      .exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
-      INSERT OR IGNORE INTO schema_version VALUES (1);
-      CREATE TABLE IF NOT EXISTS payments (payment_id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL, entry TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS payments_state ON payments(state);`);
-    const versions = this.db
-      .prepare("SELECT version FROM schema_version")
-      .all() as { version: number }[];
-    if (versions.length !== 1 || versions[0]?.version !== 1) {
+    try {
+      if (path !== ":memory:") chmodSync(path, 0o600);
+      this.db.pragma("journal_mode = WAL");
+      this.db.pragma("synchronous = FULL");
+      this.db.transaction(() => {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
+          INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version);
+          CREATE TABLE IF NOT EXISTS payments (payment_id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL, entry TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS payments_state ON payments(state);`);
+        const versions = this.db
+          .prepare("SELECT version FROM schema_version")
+          .all() as { version: number }[];
+        const version = versions[0]?.version;
+        if (versions.length !== 1 || (version !== 1 && version !== LEDGER_SCHEMA_VERSION))
+          throw new Error("Unsupported payment ledger schema");
+        if (version === 1) {
+          this.db.exec(`CREATE TABLE IF NOT EXISTS refunds (
+            refund_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
+            state TEXT NOT NULL, amount TEXT NOT NULL, asset TEXT NOT NULL,
+            payer TEXT NOT NULL, tx_hash TEXT, tx_xdr TEXT,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS payments_state_updated ON payments(state, updated_at);`);
+          this.db.prepare("UPDATE schema_version SET version = ?").run(LEDGER_SCHEMA_VERSION);
+        }
+      }).immediate();
+    } catch (error) {
       this.db.close();
-      throw new Error("Unsupported payment ledger schema");
+      throw error;
     }
     this.refunds = new SqliteRefundStore(this.db);
   }
@@ -381,6 +395,7 @@ export class SqlitePaymentLedger implements PaymentLedger {
       )
       .all(...states, Date.now() - olderThanMs, limit) as { entry: string }[];
     return rows.map((r) => JSON.parse(r.entry) as PaymentEntry);
+  }
   async countByState() {
     // Index-only GROUP BY over `payments_state`; run on scrape only.
     const rows = this.db

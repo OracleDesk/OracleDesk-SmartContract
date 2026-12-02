@@ -14,10 +14,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   RegistryTraceRepository,
+  normalizeAction,
+  parseAction,
   toVerdict,
+  type RegistryAction,
   type RegistryTrace,
   type RegistryTracePage,
   type RegistryTraceReader,
+  type TraceVerdict,
 } from "./registry-trace-repository.js";
 import { TRACE_NOT_FOUND_CODE } from "./errors.js";
 
@@ -27,7 +31,7 @@ function trace(id: number, overrides: Partial<RegistryTrace> = {}): RegistryTrac
   return {
     market_id: 7n,
     agent: "GAGENT",
-    action: "buy",
+    action: { tag: "Buy" },
     trace_hash: Buffer.from("ab".repeat(32), "hex"),
     ipfs_cid: `ipfs://${id}`,
     published_at: BigInt(id),
@@ -45,14 +49,14 @@ function page(ids: number[], next: number, total: number): RegistryTracePage {
 
 interface FakeOptions {
   byId?: Map<bigint, { trace_hash: string; ipfs_cid: string }>;
-  verdictResult?: unknown;
+  verdictResult?: TraceVerdict;
   verdictError?: Error;
   agentPage?: RegistryTracePage;
   marketActionPage?: RegistryTracePage;
   onAgentArgs?: (args: { agent: string; start: bigint; limit: number }) => void;
   onMarketActionArgs?: (args: {
     market_id: bigint;
-    action: string;
+    action: RegistryAction;
     start: bigint;
     limit: number;
   }) => void;
@@ -69,7 +73,7 @@ function fakeReader(options: FakeOptions = {}): RegistryTraceReader {
         result: {
           market_id: 0n,
           agent: "GAGENT",
-          action: "create_market",
+          action: { tag: "CreateMarket" },
           trace_hash: Buffer.from(record.trace_hash, "hex"),
           ipfs_cid: record.ipfs_cid,
           published_at: 0n,
@@ -104,6 +108,23 @@ test("returns a TraceRecord translated from the on-chain trace", async () => {
   assert.equal(record.traceId, "0");
   assert.equal(record.ipfsCid, "ipfs://x");
   assert.equal(record.traceHash, hash);
+  assert.equal(record.action, "CreateMarket");
+});
+
+test("registry actions round-trip from contract and public labels", () => {
+  for (const [tag, label] of [
+    ["CreateMarket", "create_market"], ["ProposeMarket", "propose_market"],
+    ["Buy", "buy"], ["Sell", "sell"], ["Skip", "skip"], ["Redeem", "redeem"],
+    ["ClaimRemainder", "claim_remainder"], ["Resolve", "resolve"],
+  ] as const) {
+    assert.deepEqual(parseAction(tag), { tag });
+    assert.equal(normalizeAction(parseAction(label)), tag);
+  }
+  const other: RegistryAction = { tag: "Other", values: ["Agent_V2"] };
+  assert.equal(normalizeAction(other), "Other:Agent_V2");
+  assert.deepEqual(parseAction("other:Agent_V2"), other);
+  for (const input of ["Unknown", "Other:", "other:a-b", `Other:${"a".repeat(33)}`])
+    assert.throws(() => parseAction(input), /Invalid trace action/);
 });
 
 test("returns undefined for a trace id the registry does not know (TraceNotFound 3005)", async () => {
@@ -241,14 +262,16 @@ test("lists an agent's traces from the #57 index", async () => {
   assert.equal(result.next, "2");
   assert.equal(result.total, "5");
   assert.deepEqual(result.items.map((e) => e.traceId), ["0", "1"]);
-  assert.equal(result.items[0].traceHash, "ab".repeat(32));
-  assert.equal(result.items[0].agent, "GAGENT");
+  const [item] = result.items;
+  assert.ok(item);
+  assert.equal(item.traceHash, "ab".repeat(32));
+  assert.equal(item.agent, "GAGENT");
   // Unpaid listing must not leak the CID (bypass paywall risk).
-  assert.equal("ipfsCid" in result.items[0], false);
+  assert.equal("ipfsCid" in item, false);
 });
 
 test("lists a market/action pair and clamps the page size", async () => {
-  let seen: { market_id: bigint; action: string; start: bigint; limit: number } | undefined;
+  let seen: { market_id: bigint; action: RegistryAction; start: bigint; limit: number } | undefined;
   const repo = new RegistryTraceRepository(
     fakeReader({
       marketActionPage: page([3], 4, 4),
@@ -256,9 +279,9 @@ test("lists a market/action pair and clamps the page size", async () => {
     }),
   );
   const result = await repo.listByMarketAction("7", "buy", "3", 1_000);
-  assert.deepEqual(seen, { market_id: 7n, action: "buy", start: 3n, limit: 25 });
-  assert.equal(result.items[0].marketId, "7");
-  assert.equal(result.items[0].action, "buy");
+  assert.deepEqual(seen, { market_id: 7n, action: { tag: "Buy" }, start: 3n, limit: 25 });
+  assert.equal(result.items[0]?.marketId, "7");
+  assert.equal(result.items[0]?.action, "buy");
 });
 
 test("defaults the cursor and page size when omitted", async () => {
