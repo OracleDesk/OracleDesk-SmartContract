@@ -24,7 +24,7 @@ router = { path = "../router" }
 timelock = { path = "../timelock" }
 
 [dev-dependencies]
-wasmparser = "0.116"
+wasmparser = "0.264"
 stellar-xdr = { version = "27.0.0", features = ["std"] }
 proptest = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
