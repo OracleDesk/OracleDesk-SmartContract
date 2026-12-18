@@ -88,5 +88,6 @@ pub fn validate_spec_bounds(_env: &Env, rule: &ResolutionSpec) -> Result<(), Err
         ResolutionSpec::Committee(_) => Ok(()),
         ResolutionSpec::Hybrid(cfg) => validate_hybrid_bounds(cfg),
         ResolutionSpec::HybridV2(cfg) => validate_hybrid_v2_bounds(cfg),
+        ResolutionSpec::PriceQuorum(cfg) => check_staleness(cfg.max_staleness),
     }
 }
