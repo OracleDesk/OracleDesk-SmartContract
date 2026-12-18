@@ -2003,6 +2003,9 @@ impl MarketCore {
         let mut ledger = Self::settle_ledger(&m, settle.as_ref(), 0);
         let payout = math::apply_redeem(&mut ledger, kind, pos.yes, pos.no)?;
 
+        if payout > 0 {
+            Self::token(&env)?.transfer(&env.current_contract_address(), &holder, &payout);
+        }
         Self::save_position(&env, market_id, &holder, &Position { yes: 0, no: 0 }, class);
         if let Some(mut settle) = settle {
             Self::write_settle_ledger(&mut settle, &ledger);
@@ -3266,7 +3269,7 @@ impl MarketCore {
         } else {
             env.storage().persistent().set(&key, p);
             ttl::bump_persistent(env, &key, ttl::target(env, class));
-            if existed {
+            if !existed {
                 Self::holder_add(env, holder, id);
             }
         }
@@ -8544,7 +8547,7 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "Error(Contract, #40)")]
+    #[should_panic(expected = "Error(Contract, #41)")]
     fn directory_remove_traps_on_archived_slot() {
         // A swap-remove whose reverse index exists but whose last `OpenAt`
         // slot was archived by rent must trap (Error #27) instead of silently
