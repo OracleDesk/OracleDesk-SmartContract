@@ -19,7 +19,7 @@
     "@oracledesk/bindings-resolver": "file:../packages/bindings/resolver",
     "@oracledesk/bindings-treasury": "file:../packages/bindings/treasury",
     "@oracledesk/core": "file:../packages/core",
-    "@stellar/stellar-sdk": "^16.0.1",
+    "@stellar/stellar-sdk": "^17.5.0",
     "dotenv": "^17.4.2",
     "multiformats": "14.0.5",
     "pg": "^8.16.3",
