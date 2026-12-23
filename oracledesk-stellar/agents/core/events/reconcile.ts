@@ -145,11 +145,11 @@ export function reconcileTraceEvents(
       mismatches.push(`side: trace=${order.outcome}, chain=${action.outcome}`);
     }
     if (typeof order.collateralIn === "string") {
-      if (!/^-?\\d+$/.test(order.collateralIn)) mismatches.push("collateral: trace value is not an integer");
+      if (!/^-?\d+$/.test(order.collateralIn)) mismatches.push("collateral: trace value is not an integer");
       else if (BigInt(order.collateralIn) !== action.collateral) mismatches.push(`collateral: trace=${order.collateralIn}, chain=${action.collateral}`);
     }
     if (typeof order.minSharesOut === "string" && action.shares !== undefined) {
-      if (!/^\\d+$/.test(order.minSharesOut)) mismatches.push("minimum shares: trace value is not an unsigned integer");
+      if (!/^\d+$/.test(order.minSharesOut)) mismatches.push("minimum shares: trace value is not an unsigned integer");
       else if (action.shares < BigInt(order.minSharesOut)) mismatches.push(`shares: chain=${action.shares}, minimum=${order.minSharesOut}`);
     }
     report.push({
