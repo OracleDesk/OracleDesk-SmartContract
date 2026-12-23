@@ -152,6 +152,7 @@ pub enum Error {
     InvalidRoles = 5021,
     NoPendingRecovery = 5022,
     RecoveryNotReady = 5023,
+    InvalidArgs = 5024,
 }
 
 #[contractevent]
