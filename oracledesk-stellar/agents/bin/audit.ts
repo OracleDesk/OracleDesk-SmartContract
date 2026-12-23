@@ -95,6 +95,11 @@ async function verifyBatchMembership(
       return { status: "unavailable", reason: error instanceof Error ? error.message : "batch manifest unavailable" };
     }
     try {
+      const manifestHash = createHash("sha256").update(Buffer.from(manifestText, "utf8")).digest("hex");
+      const manifestCidCheck = checkCidAgainstTraceHash(parseTraceLocator(batch.manifestCid), manifestHash);
+      if (manifestCidCheck.level === "cid-multihash" && !manifestCidCheck.ok) {
+        return { status: "bad", reason: "batch manifest CID multihash does not match its content" };
+      }
       const { deployments, networkPassphrase } = registryConnection();
       const manifest = JSON.parse(manifestText) as unknown;
       const membership = batchManifestMembership({
