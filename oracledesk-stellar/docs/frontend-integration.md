@@ -132,54 +132,38 @@ There is deliberately no on-chain "breaker tripped" event (a reverted
 invocation's events are rolled back with it) — surface trips to users from
 the error codes above and the views here.
 
-## Selling an exact share count
+## Selling outcome shares
 
-Use `sell_shares` to sell an exact number of outcome shares. The
-contract does the curve inversion on-chain (including an exact integer
-square root) and rounds in the pool's favour, so you never have to invert anything off-chain or pad the share bound.
+The on-chain interface sells for an exact collateral amount and bounds the
+shares consumed. It does not expose `sell_shares` or
+`quote_sell_shares`. Use `quote_sell` to estimate the shares required,
+then call `sell` (or `sell_v2` when you also need a deadline and average
+execution-price limit):
 
 ```ts
-const quote = (await contract.quote_sell_shares({
+const collateralOut = 375_000_000n;
+const maxSharesIn = (await contract.quote_sell({
   market_id,
   outcome,
-  shares_in: 375_000_000n, // 37.5 YES shares
+  collateral_out: collateralOut,
 })).result;
 
-const tx = await contract.sell_shares({
+const tx = await contract.sell_v2({
   trader: userAddress,
   market_id,
   outcome,
-  shares_in: 375_000_000n,
-  min_collateral_out: (quote * 9_950n) / 10_000n, // 50bps slippage
+  collateral_out: collateralOut,
+  max_shares_in: (maxSharesIn * 10_050n) / 10_000n, // 50bps share slippage
+  limit_price_bps: 0,
+  deadline: BigInt(Math.floor(Date.now() / 1000) + 60),
 });
 ```
 
-Behaviour and errors:
+`sell` returns the shares consumed. `sell_v2` adds a ledger-time deadline
+and an optional minimum average execution price. The `max_shares_in` bound
+protects the seller from spending more shares than expected; quote immediately
+before constructing the transaction because pool reserves can change.
 
-- Returns the exact `collateral_out` transferred to the trader.
-- `SlippageExceeded` (#12) if `collateral_out < min_collateral_out`.
-- `InsufficientShares` (#13) if the trader holds fewer than `shares_in`.
-- `InsufficientLiquidity` (#11) if the pool cannot absorb the size.
-- `InvalidInput` (#2) for non-positive `shares_in`, or when the resulting
-  `collateral_out` floors to zero (a tiny sell will revert rather than
-  silently burn shares).
-- Publishes the same `Trade` event as `sell` with `is_buy: false`, so
-  indexers need no schema change.
-
-To close a position entirely, pass `shares_in == held` (read via
-`get_position(market_id, holder)`). Selling the whole position removes the
-`Position` storage entry when the other side is also zero, so a "Sell all"
-button leaves no dust behind.
-
-`quote_sell_shares(market_id, outcome, shares_in)` returns the collateral
-a sell would pay *right now*. Like `quote_sell`, it does not check the
-market is tradable — it is a pure pricing view. Call it immediately before
-building the `sell_shares` transaction and pass a `min_collateral_out` a
-few bps below the quote.
-
-`sell` / `quote_sell` still take an exact `collateral_out` and return
-how many shares it costs, for backward compatibility. New code should prefer
-`sell_shares`.
 
 ## Batch redemption (`redeem_many` / `claim_pool_remainders`)
 
@@ -280,54 +264,6 @@ Caveats to design around:
   should floor identically.
 - Markets created before the accumulator existed revert `NotSupported`;
   fall back to `get_price` for them.
-
-## Splitting and merging complete sets
-
-Besides trading against the pool, holders can convert collateral to
-shares and back at par without touching the pool:
-
-- `split(holder, market_id, amount)` pulls `amount` collateral from
-  `holder` and credits `amount` YES **and** `amount` NO to their
-  position. No fee, no price impact.
--  `merge(holder, market_id, amount)` burns `amount` YES and `amount`
-  NO and pays `amount` collateral back. No fee, no price impact.
-
-Neither changes `fees_accrued` or the pool reserves. Both are authorized
-by the holder and emit `SetsSplit` / `SetsMerged` respectively (decode these
-in your indexer to track position changes that didn't come from a trade).
-
-Lifecycle differs between the two:
-
--  `split` requires the market to be `Open` and the current ledger time
-   to be strictly before `close_time`, and is blocked while the contract
-   is paused. After close, splitting has no purpose and opens timing
-   games.
-- `merge` requires the market to be `Open`, but is allowed after
-   `close_time` and while the contract is paused. Merging is a pure
-   exit that cannot harm the pool, and letting users de-wait while the
-   resolver is slow is valuable.
-
-Merging requires both legs: `position.yes >= amount` and
-`position.no >= amount`, otherwise it reverts with `InsufficientShares`
-(#13). The creator after `seed_reserves` typically holds only one leg, so
-a merge needs a buy or split first.
-
-To offer "merge all", call `quote_merge_max(market_id, holder)`, which
-returns `min(position.yes, position.no)`. The same helper is exposed as
-`math::merge_max` and mirrored in `model/fpmm_model.py` / `agents/core/fpmm.ts`.
-
-```ts
-const max = (await contract.quote_merge_max({ market_id, holder: userAddress })).result;
-if (max > 0n) {
-  const tx = await contract.merge({ holder: userAddress, market_id, amount: max });
-  await tx.signAndSend({ signTransaction });
-}
-```
-
-Note that split sets count towards the per-market `sets_minted` cap and thus
-can push a market into `MarketTooLarge` (#15) for future `buy` calls. See
-`docs/architecture.md` for the griefing discussion and the chosen
-mitigation.
 
 ## Moving shares between wallets
 

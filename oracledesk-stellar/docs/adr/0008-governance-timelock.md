@@ -164,3 +164,8 @@ moved guardian power over every open market at once.
   `ScheduleAct`, `VetoAct`, `ExecuteAct` and the action properties
   `NoLargeVoidWithoutDelay` and `NoLargeCancelWithoutDelay`, checked by
   `resolver_veto.cfg`.
+
+
+## Expired operation cleanup
+
+Expired operations are retired through the permissionless `expire_op(id)` entrypoint. `execute(id)` only reports `OperationExpired`; because returning an error rolls back storage writes, it does not attempt cleanup. `expire_op` removes the pending record and emits `OperationExpiredEvent` in a successful invocation, so the cleanup persists.

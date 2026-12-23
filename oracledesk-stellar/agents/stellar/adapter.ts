@@ -166,19 +166,28 @@ type DynamicContractMethod = (
 ) => Promise<AssembledCall>;
 
 type TypedMarketCoreClient = MarketCoreBindingClient;
-type TypedResolverClient = ResolverBindingClient;
 type TypedTreasuryClient = TreasuryBindingClient & {
   agent_buy_traced: DynamicContractMethod;
   agent_sell_traced: DynamicContractMethod;
+  exit_floor: DynamicContractMethod;
+  market_valuation: DynamicContractMethod;
+  get_price_policy: DynamicContractMethod;
+  open_market_count: DynamicContractMethod;
+  open_market_at: DynamicContractMethod;
+};
+type TypedResolverClient = ResolverBindingClient & {
+  evidence_count: DynamicContractMethod;
+  evidence_at: DynamicContractMethod;
 };
 type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   publish_decision_trace: DynamicContractMethod;
-  // #325: added after the committed bindings were generated; called through
-  // the same dynamic client path as publish_decision_trace.
+  // Runtime additions not yet present in the committed generated bindings.
   report_unavailable: DynamicContractMethod;
   clear_unavailable: DynamicContractMethod;
   set_availability_reporter: DynamicContractMethod;
   availability_reporter: DynamicContractMethod;
+  get_trace: DynamicContractMethod;
+  trace_count: DynamicContractMethod;
 };
 
 /**
@@ -982,7 +991,7 @@ export class StellarAdapter {
 
   /** Effective exit floor for `marketId`, in bps. */
   async exitFloor(marketId: bigint): Promise<bigint> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
     const { result } = await client.exit_floor({ market_id: marketId });
     return BigInt(result);
   }
@@ -996,7 +1005,7 @@ export class StellarAdapter {
     outcome: { tag: "Yes" | "No"; values: void };
     collateral_out: bigint;
   }): Promise<bigint> {
-    const client = await this.client<any>("market_core", "@oracledesk/bindings-market-core");
+    const client = await this.client<TypedMarketCoreClient>("market_core", "@oracledesk/bindings-market-core");
     const { result } = await client.quote_sell(args);
     return BigInt(unwrapContractResult("quote_sell", result) as bigint);
   }
@@ -1063,7 +1072,7 @@ export class StellarAdapter {
 
   /** The resolver's `trade_status` for `marketId` (#273): what the treasury's pre-buy check reads. */
   async tradeStatus(marketId: bigint): Promise<TradeStatusRead> {
-    const client = await this.client<any>("resolver", "@oracledesk/bindings-resolver");
+    const client = await this.client<TypedResolverClient>("resolver", "@oracledesk/bindings-resolver");
     const r = unwrapContractResult("trade_status", (await client.trade_status({ market_id: marketId })).result) as {
       spec: { tag: TradeStatusRead["spec"] };
       state: { tag: string };
@@ -1250,8 +1259,8 @@ export class StellarAdapter {
   }
 
   async marketValuation(marketId: bigint): Promise<{ cost_basis: bigint; floor_value: bigint; spot_value: bigint; at_risk: bigint }> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
-    const v = unwrapContractResult("market_valuation", (await client.market_valuation({ market_id: marketId })).result) as any;
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
+    const v = unwrapContractResult("market_valuation", (await client.market_valuation({ market_id: marketId })).result) as unknown as { cost_basis: bigint; floor_value: bigint; spot_value: bigint; at_risk: bigint };
     return { cost_basis: BigInt(v.cost_basis), floor_value: BigInt(v.floor_value), spot_value: BigInt(v.spot_value), at_risk: BigInt(v.at_risk) };
   }
 
@@ -1275,7 +1284,7 @@ export class StellarAdapter {
     maxImpactBps: bigint;
     maxSlippageBps: bigint;
   }> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
     const p = (await client.get_price_policy()).result as {
       max_buy_price_bps: number | bigint;
       min_sell_price_bps: number | bigint;
@@ -1296,7 +1305,7 @@ export class StellarAdapter {
    * out of `tradableMarkets` for being close to `close_time`.
    */
   async openMarkets(): Promise<bigint[]> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
     const count = Number((await client.open_market_count()).result);
     const core = this.opts.deployments.contracts.market_core;
     const ids: bigint[] = [];
@@ -1481,7 +1490,7 @@ export class StellarAdapter {
 
   /** `addr`'s balance of the market-core collateral token, in stroops. */
   async collateralBalance(addr: string): Promise<bigint> {
-    const client = await this.client<any>("market_core", "@oracledesk/bindings-market-core");
+    const client = await this.client<TypedMarketCoreClient>("market_core", "@oracledesk/bindings-market-core");
     const config = unwrapContractResult("get_config", (await client.get_config()).result) as { collateral: string };
     return this.readToken(config.collateral, addr);
   }
@@ -1579,7 +1588,7 @@ export class StellarAdapter {
 
   /** The attestation-linked evidence citations recorded for `marketId` (resolver `evidence_at`). */
   async attestationEvidence(marketId: bigint): Promise<{ signer: string; outcome: "Yes" | "No" | "Invalid"; traceId: bigint; traceHash: string }[]> {
-    const client = await this.client<any>("resolver", "@oracledesk/bindings-resolver");
+    const client = await this.client<TypedResolverClient>("resolver", "@oracledesk/bindings-resolver");
     const count = Number((await client.evidence_count({ market_id: marketId })).result);
     const out = [];
     for (let index = 0; index < count; index++) {
@@ -1601,7 +1610,7 @@ export class StellarAdapter {
 
   /** CID and on-chain plaintext hash used by the availability probe (#325). */
   async traceMetadata(traceId: bigint): Promise<{ cid: string; traceHash: string }> {
-    const client = await this.client<any>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     const t = unwrapContractResult("get_trace", (await client.get_trace({ trace_id: traceId })).result) as {
       ipfs_cid: string;
       trace_hash: Uint8Array;
@@ -1611,7 +1620,7 @@ export class StellarAdapter {
 
   /** Number of trace ids that have been allocated. Simulation-only read. */
   async traceCount(): Promise<bigint> {
-    const client = await this.client<any>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     return BigInt((await client.trace_count({})).result);
   }
 

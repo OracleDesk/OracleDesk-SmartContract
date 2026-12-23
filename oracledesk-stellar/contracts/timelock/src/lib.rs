@@ -178,6 +178,14 @@ pub struct OperationCancelled {
     pub id: u64,
 }
 
+/// Emitted when anyone retires an operation after its execution grace period.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationExpiredEvent {
+    #[topic]
+    pub id: u64,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EmergencyExecuted {
@@ -370,7 +378,8 @@ impl Timelock {
             return Err(Error::OperationNotReady);
         }
         if now > op.expires {
-            env.storage().persistent().remove(&DataKey::Op(id));
+            // Returning an error rolls back storage writes. Expiry cleanup is
+            // therefore an explicit successful, permissionless operation.
             return Err(Error::OperationExpired);
         }
 
@@ -489,6 +498,18 @@ impl Timelock {
             }
         }
         Ok(count)
+    }
+
+    /// Retires an expired operation. This is permissionless and returns
+    /// success so the removal and audit event persist on-ledger.
+    pub fn expire_op(env: Env, id: u64) -> Result<(), Error> {
+        let op: Operation = Self::load_op(&env, id)?;
+        if env.ledger().timestamp() <= op.expires {
+            return Err(Error::OperationNotPending);
+        }
+        env.storage().persistent().remove(&DataKey::Op(id));
+        OperationExpiredEvent { id }.publish(&env);
+        Ok(())
     }
 
     /// Bypasses the delay for a small allow-list of safety calls. The
@@ -1279,6 +1300,30 @@ mod test {
             f.timelock.try_execute(&id),
             Err(Ok(Error::OperationExpired))
         );
+    }
+
+    #[test]
+    fn expired_operation_is_retired_by_permissionless_successful_cleanup() {
+        let f = fixture();
+        let fn_name = Symbol::new(&f.env, "set_paused");
+        let args = args_bool(&f.env, true);
+        let id = f.timelock.schedule(&f.target.address, &fn_name, &args);
+        f.env
+            .ledger()
+            .set_timestamp(f.env.ledger().timestamp() + MIN_DELAY + EXECUTION_GRACE + 1);
+
+        // A failed execute must not pretend it cleaned up persistent storage.
+        assert_eq!(f.timelock.try_execute(&id), Err(Ok(Error::OperationExpired)));
+        assert!(f.timelock.operation(&id).is_some());
+
+        // Expiry is a successful permissionless state transition.
+        f.timelock.expire_op(&id);
+        assert_eq!(f.timelock.operation(&id), None);
+        assert_eq!(
+            f.timelock.try_execute(&id),
+            Err(Ok(Error::OperationNotFound))
+        );
+        assert!(!f.target.paused());
     }
 
     #[test]

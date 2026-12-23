@@ -190,18 +190,6 @@ async function verifyTraceHash(
   return hash === expectedHash;
 }
 
-async function reExecuteStrategy(
-  strategyVersion: string,
-  inputs: Record<string, unknown>,
-): Promise<{ action: string; amount: string; minSharesOut: string }> {
-  // Strategy execution would be dynamically loaded here
-  // For now, return a placeholder
-  return {
-    action: "buy",
-    amount: "0",
-    minSharesOut: "0",
-  };
-}
 
 async function auditTrace(
   traceId: string,
@@ -256,54 +244,49 @@ async function auditTrace(
 
     const traceData = JSON.parse(content);
 
-    // Re-execute strategy
-    const reDerived = await reExecuteStrategy(
-      traceData.strategyVersion,
-      traceData.inputs,
-    );
-
-    // Compare decisions
-    const recordedMatch =
-      reDerived.action === traceData.decision.action &&
-      reDerived.minSharesOut === traceData.decision.minSharesOut;
-
-    const onChainMatch =
-      traceData.decision.action === traceData.onChainEffect.action;
-
-    let verdict: "match" | "deviation" | "mismatch" | "unverifiable" =
-      "unverifiable";
-    let deviationReason: string | undefined;
-
-    if (recordedMatch && onChainMatch) {
-      verdict = "match";
-    } else if (recordedMatch || onChainMatch) {
-      verdict = "deviation";
-      if (!recordedMatch) {
-        deviationReason = "re-derived decision differs from recorded";
-      }
-      if (!onChainMatch) {
-        deviationReason = "on-chain effect differs from recorded decision";
-      }
-    } else {
-      verdict = "mismatch";
-      deviationReason = "re-derived decision does not match on-chain effect";
+    // v1 and v2 trace envelopes do not contain strategyVersion,
+    // decision, or onChainEffect. Never manufacture a replay result from
+    // absent fields: report the verified trace as pending reconciliation
+    // until an event source can prove its corresponding on-chain action.
+    const schemaVersion = traceData.schemaVersion === 2 ? "v2" : traceData.schemaVersion === undefined ? "v1" : "invalid";
+    const validEnvelope =
+      (schemaVersion === "v1" || schemaVersion === "v2") &&
+      typeof traceData.action === "string" &&
+      typeof traceData.timestamp === "number" &&
+      traceData.inputs !== null &&
+      typeof traceData.inputs === "object";
+    if (!validEnvelope) {
+      return {
+        traceId,
+        recordedDecision: { action: "", amount: "", minSharesOut: "" },
+        reDerivedDecision: { action: "", amount: "", minSharesOut: "" },
+        onChainEffect: { txHash: "", amount: "", shares: "" },
+        traceContent: { hash: record.traceHash, inputs: {}, strategyVersion: "", timestamp: 0 },
+        verdict: "unverifiable",
+        deviationReason: "unsupported or invalid trace schema",
+        timestamp: Date.now(),
+        validation,
+      };
     }
-
+    const inputs = traceData.inputs as Record<string, unknown>;
+    const order = (inputs.order && typeof inputs.order === "object" ? inputs.order : {}) as Record<string, unknown>;
+    const amount = typeof order.collateralIn === "string" ? order.collateralIn : typeof order.sharesIn === "string" ? order.sharesIn : "";
+    const minimum = typeof order.minSharesOut === "string" ? order.minSharesOut : typeof order.minCollateralOut === "string" ? order.minCollateralOut : "";
     return {
       traceId,
-      recordedDecision: traceData.decision,
-      reDerivedDecision: reDerived,
-      onChainEffect: traceData.onChainEffect,
+      recordedDecision: { action: traceData.action, amount, minSharesOut: minimum },
+      reDerivedDecision: { action: "", amount: "", minSharesOut: "" },
+      onChainEffect: { txHash: "", amount: "", shares: "" },
       traceContent: {
         hash: record.traceHash,
-        inputs: traceData.inputs,
-        strategyVersion: traceData.strategyVersion,
+        inputs,
+        strategyVersion: "",
         timestamp: traceData.timestamp,
       },
-      verdict,
-      deviationReason,
+      verdict: "unverifiable",
+      deviationReason: "trace integrity verified; on-chain event reconciliation is not available from the registry-only reader",
       timestamp: Date.now(),
-        validation,
+      validation,
     };
   } catch (err) {
     return {
