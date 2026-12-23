@@ -25,7 +25,7 @@ import { redactString } from "../core/redact.js";
 import { canonicalize } from "../core/trace.js";
 import { verifyTraceAttestation } from "../core/signing.js";
 import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
-import { verifyChain, type ChainVerdict } from "../../x402/trace-verification.js";
+import { verifyChain, type ChainVerdict } from "../core/trace-verification.js";
 export interface AuditTraceRecord {
   traceId: string;
   ipfsCid: string;
