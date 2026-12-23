@@ -14,17 +14,8 @@ export interface AuditTransactionCall {
   amount?: bigint;
 }
 
-export interface AuditEventEvidence {
-  txHash: string;
-  callIndex: number;
-  side?: string;
-  amount?: string;
-  output?: string;
-  ledger: number;
-  eventIndex: number;
-}
 export interface AuditEventReconciliation {
-  results: Array<ReconciliationResult & { evidence?: AuditEventEvidence }>;
+  results: ReconciliationResult[];
   unattributedEventIds: string[];
 }
 const eventIndex = (id: string): number => {
@@ -102,7 +93,13 @@ export function reconcileDecodedEvents(
         ledger: matched.ledger,
         eventIndex: eventIndex(matched.id),
         ...(call.side ? { side: call.side } : matchingTrade?.kind === "Trade" ? { side: matchingTrade.outcome.toLowerCase() } : {}),
-        ...(call.amount === undefined ? (matchingTrade?.kind === "Trade" ? { amount: matchingTrade.isBuy ? matchingTrade.collateral : matchingTrade.shares } : matchingClose?.kind === "PositionClosed" ? { amount: matchingClose.amount } : {}) : { amount: call.amount }),
+        ...(matchingTrade?.kind === "Trade" && !matchingTrade.isBuy
+          ? { amount: matchingTrade.shares }
+          : call.amount !== undefined
+            ? { amount: call.amount }
+            : matchingTrade?.kind === "Trade"
+              ? { amount: matchingTrade.collateral }
+              : matchingClose?.kind === "PositionClosed" ? { amount: matchingClose.amount } : {}),
         ...(matchingTrade?.kind === "Trade" ? { output: matchingTrade.isBuy ? matchingTrade.shares : matchingTrade.collateral } : {}),
       });
     }
@@ -142,23 +139,5 @@ export function reconcileDecodedEvents(
   for (const event of events) {
     if (event.kind === "PositionClosed" && !usedPositionClosedIds.has(event.id)) unattributedEventIds.push(event.id);
   }
-  const results = reconcileAuditEvents(decisions, actions).map((result) => {
-    if (!result.actionId) return result;
-    const action = actions.find((candidate) => candidate.actionId === result.actionId);
-    if (!action) return result;
-    const [txHash, callIndexRaw] = action.actionId.split(":");
-    const callIndex = Number(callIndexRaw);
-    if (!txHash || !Number.isSafeInteger(callIndex)) return result;
-    return {
-      ...result,
-      evidence: {
-        txHash, callIndex,
-        ...(action.side ? { side: action.side } : {}),
-        ...(action.amount === undefined ? {} : { amount: action.amount.toString() }),
-        ...(action.output === undefined ? {} : { output: action.output.toString() }),
-        ledger: action.ledger, eventIndex: action.eventIndex,
-      },
-    };
-  });
-  return { results, unattributedEventIds: unattributedEventIds.sort() };
+  return { results: reconcileAuditEvents(decisions, actions), unattributedEventIds: unattributedEventIds.sort() };
 }

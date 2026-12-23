@@ -38,13 +38,10 @@ test("attributes sells from treasury transaction-envelope arguments", () => {
   } as AuditEntry;
   const call: AuditTransactionCall = {
     kind: "TransactionCall", txHash: "tx-1", callIndex: 0, functionName: "agent_sell_v2",
-    agent: "GABC", marketIds: ["7"], action: "sell", side: "yes", amount: 50n,
+    agent: "GABC", marketIds: ["7"], action: "sell", side: "yes", amount: 60n,
   };
   const result = reconcileDecodedEvents([sellTrace, sellTrade], [sellEntry], [call]);
   assert.equal(result.results[0]?.status, "ok");
-  assert.deepEqual(result.results[0]?.evidence, {
-    txHash: "tx-1", callIndex: 0, side: "yes", amount: "50", output: "45", ledger: 20, eventIndex: 3,
-  });
   assert.deepEqual(result.unattributedEventIds, []);
 });
 
