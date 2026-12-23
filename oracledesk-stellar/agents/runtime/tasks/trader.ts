@@ -261,11 +261,6 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
             extensions: { decision, sizing: decision.sizing, dueDiligence: verdict, limitPriceBps },
           })
         : undefined;
-      if (deps.traceChain?.manifest && approved && !v2) throw new Error("manifest v3 requires complete v2 trade context; refusing an unbound live trade trace");
-      const fallbackReasoning = approved
-        ? decision.reasoning
-        : `trade rejected by due diligence: ${verdict.reasons.map((reason) => reason.code).join(", ")}`;
-      const fallbackInputs = { market, fairValueBps, ...(c.fairValue ? { fairValue: c.fairValue } : {}), decision, sizing: decision.sizing, dueDiligence: verdict };
       if (deps.traceChain?.manifest && approved && !v2) {
         throw new Error("manifest v3 requires complete v2 trade context; refusing an unbound live trade trace");
       }
@@ -273,9 +268,6 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
         ? decision.reasoning
         : `trade rejected by due diligence: ${verdict.reasons.map((reason) => reason.code).join(", ")}`;
       const fallbackInputs = { market, fairValueBps, ...(c.fairValue ? { fairValue: c.fairValue } : {}), decision, sizing: decision.sizing, dueDiligence: verdict };
-      if (deps.traceChain?.manifest && approved && !v2) {
-        throw new Error("manifest v3 requires complete v2 trade context; refusing an unbound live trade trace");
-      }
       const built = v2 ?? (deps.traceChain?.manifest
         ? buildRuntimeTrace({
             agent: "trader",
