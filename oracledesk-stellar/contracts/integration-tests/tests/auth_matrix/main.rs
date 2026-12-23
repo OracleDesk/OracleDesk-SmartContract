@@ -1140,7 +1140,7 @@ fn auth_treasury_admin_propose_op_and_collect_market_fees() {
 #[test]
 fn timelock_executes_collect_market_fees_and_returns_the_non_unit_value() {
     let w = World::new();
-    let market = w.price_market;
+    let market = w.create_market(MARKET_CLOSE, 5_000);
     let amount = 10 * USDC;
     w.env.set_auths(&[]);
     w.treasury
