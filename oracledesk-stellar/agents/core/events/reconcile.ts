@@ -144,11 +144,13 @@ export function reconcileTraceEvents(
     if (typeof order.outcome === "string" && action.outcome && order.outcome.toLowerCase() !== action.outcome) {
       mismatches.push(`side: trace=${order.outcome}, chain=${action.outcome}`);
     }
-    if (typeof order.collateralIn === "string" && BigInt(order.collateralIn) !== action.collateral) {
-      mismatches.push(`collateral: trace=${order.collateralIn}, chain=${action.collateral}`);
+    if (typeof order.collateralIn === "string") {
+      if (!/^-?\\d+$/.test(order.collateralIn)) mismatches.push("collateral: trace value is not an integer");
+      else if (BigInt(order.collateralIn) !== action.collateral) mismatches.push(`collateral: trace=${order.collateralIn}, chain=${action.collateral}`);
     }
-    if (typeof order.minSharesOut === "string" && action.shares !== undefined && action.shares < BigInt(order.minSharesOut)) {
-      mismatches.push(`shares: chain=${action.shares}, minimum=${order.minSharesOut}`);
+    if (typeof order.minSharesOut === "string" && action.shares !== undefined) {
+      if (!/^\\d+$/.test(order.minSharesOut)) mismatches.push("minimum shares: trace value is not an unsigned integer");
+      else if (action.shares < BigInt(order.minSharesOut)) mismatches.push(`shares: chain=${action.shares}, minimum=${order.minSharesOut}`);
     }
     report.push({
       status: mismatches.length ? "mismatch" : "ok",
@@ -175,10 +177,12 @@ export function reconcileTraceEvents(
     });
   }
 
-  return report.sort((a, b) =>
-    a.agent.localeCompare(b.agent) ||
-    BigInt(a.marketId) < BigInt(b.marketId) ? -1 : 1 ||
-    a.ledger - b.ledger ||
-    (a.traceId ?? "").localeCompare(b.traceId ?? ""),
-  );
+  return report.sort((a, b) => {
+    const agentOrder = a.agent.localeCompare(b.agent);
+    if (agentOrder !== 0) return agentOrder;
+    const marketA = BigInt(a.marketId);
+    const marketB = BigInt(b.marketId);
+    if (marketA !== marketB) return marketA < marketB ? -1 : 1;
+    return a.ledger - b.ledger || (a.traceId ?? "").localeCompare(b.traceId ?? "");
+  });
 }
