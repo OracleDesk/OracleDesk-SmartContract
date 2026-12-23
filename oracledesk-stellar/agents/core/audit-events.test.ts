@@ -22,6 +22,12 @@ test("attributes treasury-authorized market-core trades and reconciles their tra
   assert.equal(result.results[0]?.status, "ok");
   assert.deepEqual(result.unattributedEventIds, []);
 });
+test("does not manufacture a buy when authorization has no executed Trade event", () => {
+  const result = reconcileDecodedEvents([trace, authorized], [auditEntry]);
+  assert.deepEqual(result.results, []);
+  assert.deepEqual(result.unattributedEventIds, [authorized.id]);
+});
+
 test("does not guess the agent for a trade without a treasury authorization envelope", () => {
   const result = reconcileDecodedEvents([trace, trade], [auditEntry]);
   assert.deepEqual(result.unattributedEventIds, ["20-3-0"]);
@@ -42,6 +48,9 @@ test("attributes sells from treasury transaction-envelope arguments", () => {
   };
   const result = reconcileDecodedEvents([sellTrace, sellTrade], [sellEntry], [call]);
   assert.equal(result.results[0]?.status, "ok");
+  assert.deepEqual(result.results[0]?.evidence, {
+    txHash: "tx-1", callIndex: 0, side: "yes", amount: "50", output: "45", ledger: 20, eventIndex: 1,
+  });
   assert.deepEqual(result.unattributedEventIds, []);
 });
 
