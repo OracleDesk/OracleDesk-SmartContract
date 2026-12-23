@@ -14,8 +14,17 @@ export interface AuditTransactionCall {
   amount?: bigint;
 }
 
+export interface AuditEventEvidence {
+  txHash: string;
+  callIndex: number;
+  side?: string;
+  amount?: string;
+  output?: string;
+  ledger: number;
+  eventIndex: number;
+}
 export interface AuditEventReconciliation {
-  results: ReconciliationResult[];
+  results: Array<ReconciliationResult & { evidence?: AuditEventEvidence }>;
   unattributedEventIds: string[];
 }
 const eventIndex = (id: string): number => {
@@ -133,5 +142,23 @@ export function reconcileDecodedEvents(
   for (const event of events) {
     if (event.kind === "PositionClosed" && !usedPositionClosedIds.has(event.id)) unattributedEventIds.push(event.id);
   }
-  return { results: reconcileAuditEvents(decisions, actions), unattributedEventIds: unattributedEventIds.sort() };
+  const results = reconcileAuditEvents(decisions, actions).map((result) => {
+    if (!result.actionId) return result;
+    const action = actions.find((candidate) => candidate.actionId === result.actionId);
+    if (!action) return result;
+    const [txHash, callIndexRaw] = action.actionId.split(":");
+    const callIndex = Number(callIndexRaw);
+    if (!txHash || !Number.isSafeInteger(callIndex)) return result;
+    return {
+      ...result,
+      evidence: {
+        txHash, callIndex,
+        ...(action.side ? { side: action.side } : {}),
+        ...(action.amount === undefined ? {} : { amount: action.amount.toString() }),
+        ...(action.output === undefined ? {} : { output: action.output.toString() }),
+        ledger: action.ledger, eventIndex: action.eventIndex,
+      },
+    };
+  });
+  return { results, unattributedEventIds: unattributedEventIds.sort() };
 }

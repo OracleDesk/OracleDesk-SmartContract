@@ -51,6 +51,7 @@ interface FakeOptions {
   byId?: Map<bigint, { trace_hash: string; ipfs_cid: string }>;
   verdictResult?: TraceVerdict;
   verdictError?: Error;
+  manifestResult?: unknown;
   agentPage?: RegistryTracePage;
   marketActionPage?: RegistryTracePage;
   onAgentArgs?: (args: { agent: string; start: bigint; limit: number }) => void;
@@ -80,6 +81,7 @@ function fakeReader(options: FakeOptions = {}): RegistryTraceReader {
         },
       };
     },
+    async trace_manifest() { return { result: options.manifestResult }; },
     async trace_verdict({ trace_id, received_hash }) {
       options.onVerdictArgs?.({ trace_id, received_hash });
       if (options.verdictError) throw options.verdictError;
@@ -109,6 +111,16 @@ test("returns a TraceRecord translated from the on-chain trace", async () => {
   assert.equal(record.ipfsCid, "ipfs://x");
   assert.equal(record.traceHash, hash);
   assert.equal(record.action, "CreateMarket");
+});
+
+test("get() returns the committed manifest binding for a trace", async () => {
+  const hash = "ab".repeat(32);
+  const repo = new RegistryTraceRepository(fakeReader({
+    byId: new Map([[1n, { trace_hash: hash, ipfs_cid: "ipfs://x" }]]),
+    manifestResult: { tag: "Some", values: [{ version: 3, hash: Buffer.from("cd".repeat(32), "hex"), uri: "ipfs://manifest" }] },
+  }));
+  const record = await repo.get("1");
+  assert.deepEqual(record?.manifest, { version: 3, hash: "cd".repeat(32), uri: "ipfs://manifest" });
 });
 
 test("registry actions round-trip from contract and public labels", () => {

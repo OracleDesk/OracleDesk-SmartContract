@@ -300,6 +300,7 @@ async function auditTrace(
         timestamp: 0,
       },
       verdict: "unverifiable",
+      integrity: { hash: "unavailable", cid: "mismatch", signature: "unsigned", chain: "unavailable" },
       deviationReason: "trace not found",
       timestamp: Date.now(),
     };
@@ -352,7 +353,8 @@ async function auditTrace(
         reDerivedDecision: { action: "", amount: "", minSharesOut: "" },
         onChainEffect: { txHash: "", amount: "", shares: "" },
         traceContent: { hash: record.traceHash, inputs: {}, strategyVersion: "", timestamp: 0 },
-        verdict: "mismatch", deviationReason: "trace Ed25519 signature is invalid", timestamp: Date.now(), validation };
+        verdict: "mismatch", deviationReason: "trace Ed25519 signature is invalid", timestamp: Date.now(), validation,
+        integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: "bad", chain: chainStatus, registryVerdict: record.verdict?.tag } };
     }
 
     // Fetch trace content
@@ -408,6 +410,7 @@ async function auditTrace(
         onChainEffect: { txHash: "", amount: "", shares: "" },
         traceContent: { hash: record.traceHash, inputs: {}, strategyVersion: "", timestamp: 0 },
         verdict: "unverifiable",
+        integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, chain: chainStatus, registryVerdict: record.verdict?.tag },
         deviationReason: "unsupported or invalid trace schema",
         timestamp: Date.now(),
         validation,
@@ -448,6 +451,7 @@ async function auditTrace(
         timestamp: 0,
       },
       verdict: "unverifiable",
+      integrity: { hash: "unavailable", cid: "trace-hash-only", signature: "unsigned", chain: "unavailable", registryVerdict: record.verdict?.tag },
       deviationReason:
         err instanceof Error
           ? err.message

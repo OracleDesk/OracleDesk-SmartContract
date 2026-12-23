@@ -447,5 +447,9 @@ export async function createRegistryTraceRepository(
     },
     market_trace_count: (args) => client.market_trace_count(args),
     market_trace_at: async (args) => unwrap(await client.market_trace_at(args)),
+    trace_manifest: async (args) => {
+      const manifestClient = client as unknown as { trace_manifest: (input: { trace_id: bigint }) => Promise<{ result: { isErr(): boolean; unwrapErr(): { message: string }; unwrap(): unknown } }> };
+      return unwrap(await manifestClient.trace_manifest(args));
+    },
   });
 }
