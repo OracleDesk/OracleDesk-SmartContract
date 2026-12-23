@@ -22,10 +22,19 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";
+import { canonicalize } from "../core/trace.js";
 import { verifyTraceAttestation } from "../core/signing.js";
 import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
 import { verifyChain, type ChainVerdict } from "../../x402/trace-verification.js";
-import type { TraceRepository } from "../../x402/trace-api.js";
+export interface AuditTraceRecord {
+  traceId: string;
+  ipfsCid: string;
+  traceHash: string;
+  verdict?: { tag: string };
+}
+export interface AuditTraceRepository {
+  get(traceId: string): Promise<AuditTraceRecord | undefined>;
+}
 
 export interface AuditEntry {
   traceId: string;
@@ -92,7 +101,7 @@ export function validationClass(verdict: { tag: string } | undefined): Validatio
  * committed `deployments/testnet.json` (override with `DEPLOYMENTS_FILE`) and
  * `SOROBAN_RPC_URL` / `NETWORK_PASSPHRASE` for the connection.
  */
-export async function loadTraceRepository(): Promise<TraceRepository> {
+export async function loadTraceRepository(): Promise<AuditTraceRepository> {
   const { deployments, rpcUrl, networkPassphrase } = registryConnection();
   const { createRegistryTraceRepository } = await import("../../x402/registry-trace-repository.js");
   return createRegistryTraceRepository({ contractId: deployments.contracts.reasoning_registry, rpcUrl, networkPassphrase });
@@ -176,24 +185,41 @@ async function runChainAudit(agent: string): Promise<void> {
   if (!report.ok) process.exitCode = 1;
 }
 
-async function fetchTraceContent(cid: string, gateway: string): Promise<string> {
-  const response = await fetch(`${gateway}/${cid}`);
-  if (!response.ok) throw new Error(`failed to fetch CID ${cid}`);
-  return response.text();
+const MAX_TRACE_BYTES = 256 * 1024;
+const TRACE_FETCH_TIMEOUT_MS = 10_000;
+
+export async function fetchTraceContent(cid: string, gateway: string): Promise<string> {
+  if (!cid || cid.startsWith("local://")) throw new Error("trace locator is not remotely fetchable");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TRACE_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${gateway}/${encodeURIComponent(cid)}`, { signal: controller.signal });
+    if (!response.ok) throw new Error(`failed to fetch CID ${cid}: HTTP ${response.status}`);
+    const declaredLength = Number(response.headers.get("content-length") ?? 0);
+    if (declaredLength > MAX_TRACE_BYTES) throw new Error("trace exceeds 256 KiB audit limit");
+    const content = await response.text();
+    if (Buffer.byteLength(content, "utf8") > MAX_TRACE_BYTES) throw new Error("trace exceeds 256 KiB audit limit");
+    return content;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
-async function verifyTraceHash(
-  content: string,
-  expectedHash: string,
-): Promise<boolean> {
-  const hash = createHash("sha256").update(content).digest("hex");
-  return hash === expectedHash;
+/** Verify canonical JSON, matching the trace producer's canonical hash rule. */
+export async function verifyTraceHash(content: string, expectedHash: string): Promise<boolean> {
+  try {
+    const canonical = canonicalize(JSON.parse(content));
+    const actual = createHash("sha256").update(canonical).digest("hex");
+    return actual === expectedHash.toLowerCase().replace(/^0x/, "");
+  } catch {
+    return false;
+  }
 }
 
 
 async function auditTrace(
   traceId: string,
-  repository: TraceRepository,
+  repository: AuditTraceRepository,
   ipfsGateway: string,
 ): Promise<AuditEntry> {
   const record = await repository.get(traceId);
