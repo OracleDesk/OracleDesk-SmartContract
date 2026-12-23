@@ -1668,18 +1668,38 @@ export class StellarAdapter {
   }
 
   /** CID and on-chain plaintext hash used by the availability probe (#325). */
-  async traceMetadata(traceId: bigint): Promise<{ cid: string; traceHash: string; verdict?: { tag: string } }> {
+  async traceMetadata(traceId: bigint): Promise<{ cid: string; traceHash: string; verdict?: { tag: string }; agent: string; marketId: bigint; action: TraceActionType }> {
     const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     const t = unwrapContractResult("get_trace", (await client.get_trace({ trace_id: traceId })).result) as {
       ipfs_cid: string;
       trace_hash: Uint8Array;
+      agent: string;
+      market_id: bigint;
+      action: TraceActionType;
     };
     const traceHash = Buffer.from(t.trace_hash);
     const rawVerdict = unwrapContractResult(
       "trace_verdict",
       (await client.trace_verdict({ trace_id: traceId, received_hash: traceHash })).result,
     ) as { tag: string };
-    return { cid: t.ipfs_cid, traceHash: traceHash.toString("hex"), verdict: { tag: rawVerdict.tag } };
+    return { cid: t.ipfs_cid, traceHash: traceHash.toString("hex"), verdict: { tag: rawVerdict.tag }, agent: t.agent, marketId: BigInt(t.market_id), action: t.action };
+  }
+
+  /** Optional Ed25519 attestation stored with a trace. */
+  async traceSignature(traceId: bigint): Promise<{ publicKey: Buffer; signature: Buffer } | undefined> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const raw = (await client.get_trace_signature({ trace_id: traceId })).result as unknown;
+    if (raw === null || raw === undefined) return undefined;
+    let pair: unknown = raw;
+    if (typeof raw === "object" && raw !== null && "tag" in raw) {
+      const option = raw as { tag?: unknown; values?: unknown[] };
+      if (option.tag === "None") return undefined;
+      if (option.tag === "Some" && Array.isArray(option.values)) pair = option.values[0];
+    }
+    if (!Array.isArray(pair) || pair.length !== 2 || !(pair[0] instanceof Uint8Array) || !(pair[1] instanceof Uint8Array)) {
+      throw new Error("registry returned a malformed trace signature");
+    }
+    return { publicKey: Buffer.from(pair[0]), signature: Buffer.from(pair[1]) };
   }
 
   /** Number of registry traces indexed for a market. */

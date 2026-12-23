@@ -119,6 +119,40 @@
           },
           "signature": {
             "type": "string"
+          },
+          "integrity": {
+            "type": "object",
+            "required": [
+              "hash",
+              "cid",
+              "signature"
+            ],
+            "properties": {
+              "hash": {
+                "enum": [
+                  "ok",
+                  "mismatch",
+                  "unavailable"
+                ]
+              },
+              "cid": {
+                "enum": [
+                  "ok",
+                  "trace-hash-only",
+                  "mismatch"
+                ]
+              },
+              "signature": {
+                "enum": [
+                  "ok",
+                  "bad",
+                  "unsigned"
+                ]
+              },
+              "registryVerdict": {
+                "type": "string"
+              }
+            }
           }
         }
       }

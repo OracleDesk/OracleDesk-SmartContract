@@ -70,6 +70,7 @@ export interface AuditEntry {
   deviationReason?: string;
   timestamp: number;
   signature?: string;
+  integrity?: { hash: "ok" | "mismatch" | "unavailable"; cid: "ok" | "trace-hash-only" | "mismatch"; signature: "ok" | "bad" | "unsigned"; registryVerdict?: string };
 }
 
 export interface AuditReport {
@@ -128,7 +129,12 @@ export async function loadTraceRepository(): Promise<AuditTraceRepository> {
         return undefined;
       }
       const metadata = await adapter.traceMetadata(id);
-      return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash, verdict: metadata.verdict };
+      const manifest = await adapter.traceManifest(id);
+      const signature = await adapter.traceSignature(id);
+      return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash, verdict: metadata.verdict,
+        agent: metadata.agent, marketId: metadata.marketId, action: metadata.action,
+        ...(signature ? { signature } : {}),
+        ...(manifest ? { manifest: { version: manifest.version, hash: manifest.hash } } : {}) };
     },
     async listAgent(agent: string): Promise<string[]> {
       const count = await adapter.agentTraceCount(agent);
@@ -301,10 +307,27 @@ async function auditTrace(
         onChainEffect: { txHash: "", amount: "", shares: "" },
         traceContent: { hash: record.traceHash, inputs: {}, strategyVersion: "", timestamp: 0 },
         verdict: "unverifiable",
+        integrity: { hash: "unavailable", cid: "mismatch", signature: "unsigned", registryVerdict: record.verdict?.tag },
         deviationReason: "CID multihash does not match the on-chain trace hash",
         timestamp: Date.now(),
         validation,
       };
+    }
+
+    const signatureStatus = record.signature && record.agent && record.marketId !== undefined && record.action
+      ? (verifyTraceAttestation(record.signature.publicKey, record.signature.signature, {
+          networkPassphrase: registryConnection().networkPassphrase,
+          registryId: registryConnection().deployments.contracts.reasoning_registry,
+          agent: record.agent, marketId: record.marketId, action: record.action,
+          traceHash: Buffer.from(record.traceHash.replace(/^0x/, ""), "hex"),
+        }) ? "ok" : "bad")
+      : "unsigned";
+    if (signatureStatus === "bad") {
+      return { traceId, recordedDecision: { action: "", amount: "", minSharesOut: "" },
+        reDerivedDecision: { action: "", amount: "", minSharesOut: "" },
+        onChainEffect: { txHash: "", amount: "", shares: "" },
+        traceContent: { hash: record.traceHash, inputs: {}, strategyVersion: "", timestamp: 0 },
+        verdict: "mismatch", deviationReason: "trace Ed25519 signature is invalid", timestamp: Date.now(), validation };
     }
 
     // Fetch trace content
@@ -325,6 +348,7 @@ async function auditTrace(
           timestamp: 0,
         },
         verdict: "unverifiable",
+        integrity: { hash: "mismatch", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, registryVerdict: record.verdict?.tag },
         deviationReason: "hash mismatch",
         timestamp: Date.now(),
         validation,
@@ -373,6 +397,7 @@ async function auditTrace(
         strategyVersion: "",
         timestamp: traceData.timestamp,
       },
+      integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, registryVerdict: record.verdict?.tag },
       verdict: "unverifiable",
       deviationReason: "trace integrity verified; on-chain event reconciliation is not available from the registry-only reader",
       timestamp: Date.now(),
@@ -614,7 +639,7 @@ async function main(): Promise<void> {
     }
   }
   const integrityFailure = entries.some((entry) =>
-    /hash mismatch|CID multihash does not match|unsupported or invalid trace schema/i.test(entry.deviationReason ?? ""),
+    /hash mismatch|CID multihash does not match|unsupported or invalid trace schema|signature is invalid/i.test(entry.deviationReason ?? ""),
   );
   const reconciliationFailure = Boolean(eventReconciliation?.results.some((result) => result.status !== "ok"));
   const incomplete = !eventReconciliation || Boolean(eventSourceGap) ||
