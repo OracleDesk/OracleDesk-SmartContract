@@ -41,6 +41,18 @@ persist_operation() {
   mv "$tmp" "$OUT"
 }
 
+retire_expired_operation() {
+  local name=$1 tmp
+  tmp=$(mktemp "${OUT}.XXXXXX")
+  jq --arg name "$name" '
+    .timelock_ops = (.timelock_ops // {}) |
+    del(.timelock_ops[$name]) |
+    .timelock_attempts = (.timelock_attempts // {}) |
+    .timelock_attempts[$name] = ((.timelock_attempts[$name] // 0) + 1)
+  ' "$OUT" > "$tmp"
+  mv "$tmp" "$OUT"
+}
+
 hand_over() {
   local name=$1 id=$2 current salt calls op_id state output
   if [ -z "$id" ]; then log "$name: no address recorded, skipping"; return 0; fi
@@ -59,13 +71,24 @@ hand_over() {
 
   op_id=$(jq -r --arg name "$name" '.timelock_ops[$name] // empty' "$OUT")
   if [ -z "$op_id" ]; then
-    salt=$(printf '%s' "$NETWORK:$TIMELOCK:$name:$id:accept_admin:v1" | sha256sum | awk '{print $1}')
+    local attempt
+    attempt=$(jq -r --arg name "$name" '.timelock_attempts[$name] // 0' "$OUT")
+    salt=$(printf '%s' "$NETWORK:$TIMELOCK:$name:$id:accept_admin:v1:$attempt" | sha256sum | awk '{print $1}')
     calls=$(jq -cn --arg target "$id" '[{target:$target,fn_name:"accept_admin",args:[]}]')
 
     # Compute first, then schedule with exactly the same content-addressed id.
     op_id=$(invoke "$TIMELOCK" hash_batch --calls "$calls" --predecessor null --salt "0x$salt" | tail -n 1 | tr -d '"')
     op_id=${op_id#0x}
     state=$(invoke "$TIMELOCK" operation_state --id "0x$op_id" 2>/dev/null || true)
+    while printf '%s' "$state" | grep -q "Cancelled"; do
+      log "$name: prior operation was cancelled; deriving a fresh salted id"
+      retire_expired_operation "$name"
+      attempt=$(jq -r --arg name "$name" '.timelock_attempts[$name] // 0' "$OUT")
+      salt=$(printf '%s' "$NETWORK:$TIMELOCK:$name:$id:accept_admin:v1:$attempt" | sha256sum | awk '{print $1}')
+      op_id=$(invoke "$TIMELOCK" hash_batch --calls "$calls" --predecessor null --salt "0x$salt" | tail -n 1 | tr -d '"')
+      op_id=${op_id#0x}
+      state=$(invoke "$TIMELOCK" operation_state --id "0x$op_id" 2>/dev/null || true)
+    done
     if [ -z "$state" ] || [ "$state" = "null" ] || printf '%s' "$state" | grep -q "None"; then
       invoke "$TIMELOCK" schedule_batch --calls "$calls" --predecessor null --salt "0x$salt" >/dev/null
     fi
@@ -78,6 +101,7 @@ hand_over() {
   elif printf '%s' "$output" | grep -q "OperationExpired"; then
     log "$name: operation expired; recording permissionless expiry"
     invoke "$TIMELOCK" expire_op --id "0x$op_id"
+    retire_expired_operation "$name"
   elif printf '%s' "$output" | grep -q "OperationNotReady"; then
     log "$name: timelock delay has not elapsed; rerun this script later"
   else
