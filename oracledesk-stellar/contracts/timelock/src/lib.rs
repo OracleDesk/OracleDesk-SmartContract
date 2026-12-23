@@ -1235,7 +1235,7 @@ impl Timelock {
         preimage.append(&calls.clone().to_xdr(env));
         preimage.append(&predecessor.clone().to_xdr(env));
         preimage.append(&salt.clone().to_xdr(env));
-        env.crypto().sha256(&preimage).to_bytes()
+        env.crypto().sha256(&preimage).into()
     }
     fn validate_calls(env: &Env, calls: &Vec<Call>) -> Result<(), Error> {
         if calls.is_empty() || calls.len() > MAX_BATCH_CALLS { return Err(Error::BatchTooLarge); }
