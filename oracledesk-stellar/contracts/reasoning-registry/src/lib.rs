@@ -343,6 +343,10 @@ pub enum DataKey {
     MarketTrace(u64, u64),
     TraceLedger(u64),
     TraceDecision(u64),
+    TraceManifest(u64),
+    ManifestHead(Address),
+    Manifest(Address, u32),
+    ManifestRequired(Address),
     Flag(u64),
     Consumer(Address),
     Consumed(u64),
@@ -661,6 +665,9 @@ pub enum Error {
     RevealWindowOpen = 3065,
     /// `mark_reveal_missed` on a commit whose missed deadline was already counted.
     AlreadyMarkedMissed = 3066,
+    ManifestUnchanged = 3067,
+    ManifestRequired = 3068,
+    ManifestChanged = 3069,
 }
 
 #[contractevent]
@@ -719,6 +726,25 @@ pub struct TraceConsumed {
 pub struct AgentRegistered {
     #[topic]
     pub agent: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManifestRecord {
+    pub hash: BytesN<32>,
+    pub uri: String,
+    pub version: u32,
+    pub committed_at: u64,
+    pub ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManifestCommitted {
+    #[topic]
+    pub agent: Address,
+    pub version: u32,
+    pub hash: BytesN<32>,
 }
 
 #[contractevent]
@@ -962,6 +988,50 @@ impl ReasoningRegistry {
 
     pub fn get_agent(env: Env, agent: Address) -> Option<AgentRecord> {
         Self::load_agent(&env, &agent)
+    }
+
+    /// Commits a new immutable engine manifest for the authenticated agent.
+    /// Versions are monotonic and historical records remain addressable.
+    pub fn commit_manifest(env: Env, agent: Address, hash: BytesN<32>, uri: String) -> Result<u32, Error> {
+        agent.require_auth();
+        let record = Self::load_agent(&env, &agent).ok_or(Error::AgentNotRegistered)?;
+        if !matches!(record.status, AgentStatus::Active) { return Err(Error::AgentNotActive); }
+        if uri.is_empty() { return Err(Error::EmptyCid); }
+        if uri.len() > MAX_CID_LEN { return Err(Error::CidTooLong); }
+        let previous: Option<ManifestRecord> = env.storage().persistent().get(&DataKey::ManifestHead(agent.clone()));
+        if previous.as_ref().is_some_and(|head| head.hash == hash) { return Err(Error::ManifestUnchanged); }
+        let version = previous.map_or(1, |head| head.version.saturating_add(1));
+        let manifest = ManifestRecord { hash: hash.clone(), uri, version, committed_at: env.ledger().timestamp(), ledger: env.ledger().sequence() };
+        let target = ttl::long_lived_target(&env);
+        Self::put_class(&env, &DataKey::Manifest(agent.clone(), version), &manifest, target);
+        Self::put_class(&env, &DataKey::ManifestHead(agent.clone()), &manifest, target);
+        ManifestCommitted { agent, version, hash }.publish(&env);
+        Ok(version)
+    }
+
+    /// Current manifest commitment, if the agent has committed one.
+    pub fn manifest_head(env: Env, agent: Address) -> Option<ManifestRecord> {
+        env.storage().persistent().get(&DataKey::ManifestHead(agent))
+    }
+
+    /// Historical manifest commitment by monotonically increasing version.
+    pub fn manifest_at(env: Env, agent: Address, version: u32) -> Result<ManifestRecord, Error> {
+        env.storage().persistent().get(&DataKey::Manifest(agent, version)).ok_or(Error::TraceNotFound)
+    }
+
+    /// Manifest that was active when a trace was published.
+    pub fn trace_manifest(env: Env, trace_id: u64) -> Option<ManifestRecord> {
+        let trace: Trace = env.storage().persistent().get(&DataKey::Trace(trace_id))?;
+        let version: u32 = env.storage().persistent().get(&DataKey::TraceManifest(trace_id))?;
+        env.storage().persistent().get(&DataKey::Manifest(trace.agent, version))
+    }
+
+    /// Makes a committed manifest mandatory for subsequent trace publication.
+    pub fn set_manifest_required(env: Env, agent: Address, required: bool) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if Self::load_agent(&env, &agent).is_none() { return Err(Error::AgentNotRegistered); }
+        env.storage().persistent().set(&DataKey::ManifestRequired(agent), &required);
+        Ok(())
     }
 
     pub fn publish_trace(
@@ -3225,6 +3295,10 @@ impl ReasoningRegistry {
         if ipfs_cid.is_empty() {
             return Err(Error::EmptyCid);
         }
+        let manifest_head: Option<ManifestRecord> = env.storage().persistent().get(&DataKey::ManifestHead(agent.clone()));
+        if env.storage().persistent().get::<_, bool>(&DataKey::ManifestRequired(agent.clone())).unwrap_or(false) && manifest_head.is_none() {
+            return Err(Error::ManifestRequired);
+        }
         // Refresh the registration TTL on every publish (#16): without this a
         // long-running agent's `Agent` entry archives and later publishes fail.
         ttl::bump_persistent(
@@ -3265,6 +3339,9 @@ impl ReasoningRegistry {
             published_at: env.ledger().timestamp(),
         };
         Self::put_class(env, &DataKey::Trace(id), &trace, target);
+        if let Some(manifest) = env.storage().persistent().get::<_, ManifestRecord>(&DataKey::ManifestHead(agent.clone())) {
+            Self::put_class(env, &DataKey::TraceManifest(id), &manifest.version, target);
+        }
         Self::put_class(env, &DataKey::TraceLedger(id), &env.ledger().sequence(), target);
 
         let count_key = DataKey::MarketTraceCount(market_id);
