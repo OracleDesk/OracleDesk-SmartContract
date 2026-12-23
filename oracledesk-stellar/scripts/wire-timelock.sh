@@ -66,7 +66,7 @@ hand_over() {
     op_id=$(invoke "$TIMELOCK" hash_batch --calls "$calls" --predecessor null --salt "0x$salt" | tail -n 1 | tr -d '"')
     op_id=${op_id#0x}
     state=$(invoke "$TIMELOCK" operation_state --id "0x$op_id" 2>/dev/null || true)
-    if [ -z "$state" ] || [ "$state" = "null" ]; then
+    if [ -z "$state" ] || [ "$state" = "null" ] || printf '%s' "$state" | grep -q "None"; then
       invoke "$TIMELOCK" schedule_batch --calls "$calls" --predecessor null --salt "0x$salt" >/dev/null
     fi
     persist_operation "$name" "$op_id"
