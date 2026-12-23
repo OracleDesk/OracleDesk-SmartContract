@@ -25,7 +25,7 @@ import { redactString } from "../core/redact.js";
 import { canonicalize } from "../core/trace.js";
 import { verifyTraceAttestation } from "../core/signing.js";
 import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
-import { verifyChain, type ChainVerdict } from "../core/trace-verification.js";
+import { checkCidAgainstTraceHash, gatewayUrl, parseTraceLocator, verifyChain, type ChainVerdict } from "../core/trace-verification.js";
 export interface AuditTraceRecord {
   traceId: string;
   ipfsCid: string;
@@ -189,11 +189,14 @@ const MAX_TRACE_BYTES = 256 * 1024;
 const TRACE_FETCH_TIMEOUT_MS = 10_000;
 
 export async function fetchTraceContent(cid: string, gateway: string): Promise<string> {
-  if (!cid || cid.startsWith("local://")) throw new Error("trace locator is not remotely fetchable");
+  const locator = parseTraceLocator(cid);
+  if (locator.kind !== "ipfs") {
+    throw new Error(locator.kind === "local" ? "local trace locator is not remotely fetchable" : locator.reason);
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TRACE_FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(`${gateway}/${encodeURIComponent(cid)}`, { signal: controller.signal });
+    const response = await fetch(gatewayUrl(gateway, locator.cid, locator.path), { signal: controller.signal });
     if (!response.ok) throw new Error(`failed to fetch CID ${cid}: HTTP ${response.status}`);
     const declaredLength = Number(response.headers.get("content-length") ?? 0);
     if (declaredLength > MAX_TRACE_BYTES) throw new Error("trace exceeds 256 KiB audit limit");
@@ -244,6 +247,25 @@ async function auditTrace(
   const validation = validationClass(record.verdict);
 
   try {
+    // Verify the content-addressed locator independently from the JSON
+    // trace hash. A path-bearing IPFS URI cannot prove that the root CID is
+    // the trace bytes, so it remains explicitly trace-hash-only.
+    const locator = parseTraceLocator(record.ipfsCid);
+    const cidCheck = checkCidAgainstTraceHash(locator, record.traceHash);
+    if (cidCheck.level === "cid-multihash" && !cidCheck.ok) {
+      return {
+        traceId,
+        recordedDecision: { action: "", amount: "", minSharesOut: "" },
+        reDerivedDecision: { action: "", amount: "", minSharesOut: "" },
+        onChainEffect: { txHash: "", amount: "", shares: "" },
+        traceContent: { hash: record.traceHash, inputs: {}, strategyVersion: "", timestamp: 0 },
+        verdict: "unverifiable",
+        deviationReason: "CID multihash does not match the on-chain trace hash",
+        timestamp: Date.now(),
+        validation,
+      };
+    }
+
     // Fetch trace content
     const content = await fetchTraceContent(record.ipfsCid, ipfsGateway);
 
