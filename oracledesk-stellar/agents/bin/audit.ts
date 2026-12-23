@@ -102,9 +102,27 @@ export function validationClass(verdict: { tag: string } | undefined): Validatio
  * `SOROBAN_RPC_URL` / `NETWORK_PASSPHRASE` for the connection.
  */
 export async function loadTraceRepository(): Promise<AuditTraceRepository> {
+  const { StellarAdapter } = await import("../stellar/adapter.js");
   const { deployments, rpcUrl, networkPassphrase } = registryConnection();
-  const { createRegistryTraceRepository } = await import("../../x402/registry-trace-repository.js");
-  return createRegistryTraceRepository({ contractId: deployments.contracts.reasoning_registry, rpcUrl, networkPassphrase });
+  const adapter = new StellarAdapter({
+    mode: "dry-run",
+    agentAddress: process.env.AGENT_ADDRESS ?? deployments.agent,
+    rpcUrl,
+    networkPassphrase,
+    deployments,
+  });
+  return {
+    async get(traceId: string): Promise<AuditTraceRecord | undefined> {
+      let id: bigint;
+      try {
+        id = BigInt(traceId);
+      } catch {
+        return undefined;
+      }
+      const metadata = await adapter.traceMetadata(id);
+      return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash };
+    },
+  };
 }
 
 function registryConnection(): { deployments: Deployments; rpcUrl: string; networkPassphrase: string } {
