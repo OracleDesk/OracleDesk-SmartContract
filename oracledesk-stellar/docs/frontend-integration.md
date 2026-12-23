@@ -361,8 +361,10 @@ that must agree bit-for-bit:
 The older `collateralOutForShares` / `collateral_out_for_shares` inverses
 still exist but are deprecated: they do not apply the pool-favouring
 correction loop, so they can disagree with the contract by a few units.
-Prefer `sell_shares` / `quote_sell_shares` on-chain, or `calcSellShares` /
-`calc_sell_shares` off-chain.
+For an exact share amount, use the off-chain `calcSellShares` /
+`calc_sell_shares` helper to derive a collateral-out quote, then submit
+`sell` or `sell_v2` with an explicit `max_shares_in` bound. There is no
+on-chain `sell_shares`, `quote_sell_shares`, `split`, or `merge` entrypoint.
 
 The same code ships as the dependency-free workspace package
 `@oracledesk/core` (`packages/core`): import `@oracledesk/core/fpmm` for the

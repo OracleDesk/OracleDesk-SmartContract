@@ -444,15 +444,19 @@ impl Timelock {
                         .map_err(|_| Error::InvalidConfig)?;
                 Self::apply_propose_admin(&env, new_admin, true)?;
             } else if op.fn_name == set_rule {
-                let rule = EmergencyRule::try_from_val(&env, &op.args.get_unchecked(0))
+                let raw = op.args.get(0).ok_or(Error::InvalidArgs)?;
+                let rule = EmergencyRule::try_from_val(&env, &raw)
                     .map_err(|_| Error::InvalidEmergencyRule)?;
                 Self::apply_emergency_rule(&env, rule, true)?;
             } else if op.fn_name == renew_rule {
-                let target = Address::try_from_val(&env, &op.args.get_unchecked(0))
+                let target_raw = op.args.get(0).ok_or(Error::InvalidArgs)?;
+                let name_raw = op.args.get(1).ok_or(Error::InvalidArgs)?;
+                let expires_raw = op.args.get(2).ok_or(Error::InvalidArgs)?;
+                let target = Address::try_from_val(&env, &target_raw)
                     .map_err(|_| Error::InvalidEmergencyRule)?;
-                let fn_name = Symbol::try_from_val(&env, &op.args.get_unchecked(1))
+                let fn_name = Symbol::try_from_val(&env, &name_raw)
                     .map_err(|_| Error::InvalidEmergencyRule)?;
-                let expires_at = u64::try_from_val(&env, &op.args.get_unchecked(2))
+                let expires_at = u64::try_from_val(&env, &expires_raw)
                     .map_err(|_| Error::InvalidEmergencyRule)?;
                 Self::apply_renew_emergency_rule(&env, target, fn_name, expires_at, true)?;
             } else {
@@ -484,17 +488,15 @@ impl Timelock {
         admin.require_auth();
         let now = env.ledger().timestamp();
         let mut count: u32 = 0;
-        // Iterate over all operation IDs. Since we cannot easily iterate
-        // persistent storage keys, we rely on the caller to track which
-        // IDs to prune, or we provide a partial prune by checking a range.
-        // For now, this function checks operation 0 and removes it if expired,
-        // and returns the count pruned (0 or 1 for a single-op example).
-        // A full implementation would require scanning all operation keys.
-        let op: Option<Operation> = Self::load_op(&env, 0).ok();
-        if let Some(op) = op {
-            if now > op.expires {
-                env.storage().persistent().remove(&DataKey::Op(0));
-                count = 1;
+        // Operation ids are monotonic and never reused. Scan the allocated
+        // range so pruning is complete rather than silently checking only id 0.
+        let next_id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(0);
+        for id in 0..next_id {
+            if let Some(op) = env.storage().persistent().get::<_, Operation>(&DataKey::Op(id)) {
+                if now > op.expires {
+                    env.storage().persistent().remove(&DataKey::Op(id));
+                    count += 1;
+                }
             }
         }
         Ok(count)
@@ -1324,6 +1326,21 @@ mod test {
             Err(Ok(Error::OperationNotFound))
         );
         assert!(!f.target.paused());
+    }
+
+    #[test]
+    fn prune_removes_every_expired_operation_not_only_the_first() {
+        let f = fixture();
+        let fn_name = Symbol::new(&f.env, "set_paused");
+        let args = args_bool(&f.env, true);
+        let first = f.timelock.schedule(&f.target.address, &fn_name, &args);
+        let second = f.timelock.schedule(&f.target.address, &fn_name, &args);
+        f.env.ledger().set_timestamp(
+            f.env.ledger().timestamp() + MIN_DELAY + EXECUTION_GRACE + 1,
+        );
+        assert_eq!(f.timelock.prune(), 2);
+        assert_eq!(f.timelock.operation(&first), None);
+        assert_eq!(f.timelock.operation(&second), None);
     }
 
     #[test]
