@@ -769,8 +769,10 @@ stable report identifier and optional Ed25519 signature.
 
 ## Trace audit CLI (#345)
 
-The audit CLI verifies registry records and content-addressed traces, then reconciles
-decisions with market-core and treasury events without re-executing strategies.
+The audit CLI verifies registry records, content-addressed trace CIDs and hashes,
+agent-chain links, Ed25519 attestations, v1/v2 Merkle batch manifests and on-chain
+inclusion proofs, then reconciles decisions with market-core and treasury events
+without re-executing strategies.
 
 ```bash
 npx tsx bin/audit.ts trace <trace-id>

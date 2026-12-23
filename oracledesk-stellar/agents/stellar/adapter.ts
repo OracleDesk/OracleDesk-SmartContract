@@ -213,6 +213,10 @@ type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   market_trace_at: DynamicContractMethod;
   agent_trace_count: DynamicContractMethod;
   agent_trace_at: DynamicContractMethod;
+  agent_batch_count: DynamicContractMethod;
+  agent_batch_at: DynamicContractMethod;
+  get_batch: DynamicContractMethod;
+  verify_trace_inclusion: DynamicContractMethod;
   commit_manifest: (args: { agent: string; hash: Buffer; uri: string }, options?: MethodOptions) => Promise<AssembledCall<number>>;
   publish_trace_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
   publish_trace_signed_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; signing_key: Buffer; signature: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
@@ -1740,6 +1744,39 @@ export class StellarAdapter {
   async agentTraceAt(agent: string, index: bigint): Promise<bigint> {
     const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     return BigInt(unwrapContractResult("agent_trace_at", (await client.agent_trace_at({ agent, index })).result) as unknown as bigint);
+  }
+
+  /** Number of anchored trace batches for an agent. */
+  async agentBatchCount(agent: string): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt((await client.agent_batch_count({ agent })).result);
+  }
+
+  /** Batch id at an agent's publish-order index. */
+  async agentBatchAt(agent: string, index: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt(unwrapContractResult("agent_batch_at", (await client.agent_batch_at({ agent, index })).result) as unknown as bigint);
+  }
+
+  /** On-chain anchor record for a batch. */
+  async traceBatch(batchId: bigint): Promise<{ agent: string; root: Buffer; leafCount: number; manifestCid: string; publishedAt: bigint }> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const batch = unwrapContractResult("get_batch", (await client.get_batch({ batch_id: batchId })).result) as {
+      agent: string; root: Buffer; leaf_count: number; manifest_cid: string; published_at: bigint;
+    };
+    return {
+      agent: batch.agent, root: Buffer.from(batch.root), leafCount: Number(batch.leaf_count),
+      manifestCid: batch.manifest_cid, publishedAt: BigInt(batch.published_at),
+    };
+  }
+
+  /** Verify an off-chain derived proof against the registry's anchored root. */
+  async verifyTraceInclusion(batchId: bigint, traceHash: string, index: number, proof: string[]): Promise<boolean> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return Boolean(unwrapContractResult("verify_trace_inclusion", (await client.verify_trace_inclusion({
+      batch_id: batchId, trace_hash: hexToBuffer(traceHash), index,
+      proof: proof.map((hash) => hexToBuffer(hash)),
+    })).result));
   }
 
   async traceCount(): Promise<bigint> {

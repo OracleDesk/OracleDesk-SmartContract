@@ -27,6 +27,7 @@ import { canonicalize } from "../core/trace.js";
 import { verifyTraceAttestation } from "../core/signing.js";
 import { reconcileDecodedEvents, type AuditTransactionCall } from "../core/audit-events.js";
 import { EventDecoder, type OracleDeskEvent } from "../core/events/decode.js";
+import { batchManifestMembership, type AnchoredTraceBatch } from "../core/audit-merkle.js";
 import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
 import { checkCidAgainstTraceHash, gatewayUrl, parseTraceLocator, verifyChain, type ChainVerdict } from "../core/trace-verification.js";
 export interface AuditTraceRecord {
@@ -44,6 +45,9 @@ export interface AuditTraceRepository {
   get(traceId: string): Promise<AuditTraceRecord | undefined>;
   listMarket?(marketId: string): Promise<string[]>;
   listAgent?(agent: string): Promise<string[]>;
+  listAgentBatches?(agent: string): Promise<string[]>;
+  getBatch?(batchId: string): Promise<AnchoredTraceBatch>;
+  verifyTraceInclusion?(batchId: string, traceHash: string, index: number, proof: string[]): Promise<boolean>;
   verifyAgentChain?(agent: string): Promise<ChainAuditReport>;
 }
 export interface AuditEntry {
@@ -63,9 +67,52 @@ export interface AuditEntry {
     signature: "ok" | "bad" | "unsigned";
     chain?: "ok" | "bad" | "unavailable";
     registryVerdict?: string;
+    merkle?: "ok" | "unbatched" | "bad" | "unavailable";
   };
   manifestVersion?: number;
+  batchId?: string;
+  batchIndex?: number;
 }
+async function verifyBatchMembership(
+  record: AuditTraceRecord,
+  repository: AuditTraceRepository,
+  ipfsGateway: string,
+): Promise<{ status: "ok" | "unbatched" | "bad" | "unavailable"; batchId?: string; index?: number; reason?: string }> {
+  if (!record.agent || !repository.listAgentBatches || !repository.getBatch || !repository.verifyTraceInclusion) {
+    return { status: "unavailable", reason: "registry reader does not expose batch inclusion methods" };
+  }
+  let batchIds: string[];
+  try { batchIds = await repository.listAgentBatches(record.agent); }
+  catch (error) { return { status: "unavailable", reason: error instanceof Error ? error.message : "batch index unavailable" }; }
+  for (const batchId of batchIds) {
+    let batch: AnchoredTraceBatch;
+    let manifestText: string;
+    try {
+      batch = await repository.getBatch(batchId);
+      if (batch.agent !== record.agent) continue;
+      manifestText = await fetchTraceContent(batch.manifestCid, ipfsGateway);
+    } catch (error) {
+      return { status: "unavailable", reason: error instanceof Error ? error.message : "batch manifest unavailable" };
+    }
+    try {
+      const { deployments, networkPassphrase } = registryConnection();
+      const manifest = JSON.parse(manifestText) as unknown;
+      const membership = batchManifestMembership({
+        manifest, batch, agent: record.agent, traceHash: record.traceHash, cid: record.ipfsCid,
+        network: createHash("sha256").update(networkPassphrase, "utf8").digest("hex"),
+        registry: deployments.contracts.reasoning_registry,
+      });
+      if (!membership) continue;
+      const verified = await repository.verifyTraceInclusion(batchId, record.traceHash, membership.index, membership.proof);
+      if (!verified) return { status: "bad", reason: "reasoning-registry rejected the Merkle inclusion proof" };
+      return { status: "ok", batchId, index: membership.index };
+    } catch (error) {
+      return { status: "bad", reason: error instanceof Error ? error.message : "batch inclusion verification failed" };
+    }
+  }
+  return { status: "unbatched" };
+}
+
 export function signAuditReport(report: AuditReport, secret: string): AuditReport {
   const keypair = Keypair.fromSecret(secret);
   const unsigned = { ...report, signer: keypair.publicKey() };
@@ -155,6 +202,19 @@ export async function loadTraceRepository(): Promise<AuditTraceRepository> {
       const traceIds: string[] = [];
       for (let index = 0n; index < count; index += 1n) traceIds.push((await adapter.agentTraceAt(agent, index)).toString());
       return traceIds;
+    },
+    async listAgentBatches(agent: string): Promise<string[]> {
+      const count = await adapter.agentBatchCount(agent);
+      const ids: string[] = [];
+      for (let index = 0n; index < count; index += 1n) ids.push((await adapter.agentBatchAt(agent, index)).toString());
+      return ids;
+    },
+    async getBatch(batchId: string): Promise<AnchoredTraceBatch> {
+      const batch = await adapter.traceBatch(BigInt(batchId));
+      return { agent: batch.agent, root: batch.root.toString("hex"), leafCount: batch.leafCount, manifestCid: batch.manifestCid };
+    },
+    verifyTraceInclusion(batchId: string, traceHash: string, index: number, proof: string[]): Promise<boolean> {
+      return adapter.verifyTraceInclusion(BigInt(batchId), traceHash, index, proof);
     },
     async listMarket(marketId: string): Promise<string[]> {
       const id = BigInt(marketId);
@@ -413,6 +473,9 @@ async function auditTrace(
         validation,
       };
     }
+    const batchIntegrity = record.agent
+      ? await verifyBatchMembership(record, repository, ipfsGateway)
+      : { status: "unavailable" as const, reason: "trace has no agent identity for batch lookup" };
     const inputs = traceData.inputs as Record<string, unknown>;
     const order = (inputs.order && typeof inputs.order === "object" ? inputs.order : {}) as Record<string, unknown>;
     const amount = typeof order.collateralIn === "string" ? order.collateralIn : typeof order.sharesIn === "string" ? order.sharesIn : "";
@@ -428,10 +491,12 @@ async function auditTrace(
         strategyVersion: "",
         timestamp: traceData.timestamp,
       },
-      integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, chain: chainStatus, registryVerdict: record.verdict?.tag },
+      integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, chain: chainStatus, registryVerdict: record.verdict?.tag, merkle: batchIntegrity.status },
       manifestVersion: record.manifest?.version,
+      ...(batchIntegrity.batchId ? { batchId: batchIntegrity.batchId } : {}),
+      ...(batchIntegrity.index === undefined ? {} : { batchIndex: batchIntegrity.index }),
       verdict: "unverifiable",
-      deviationReason: "trace integrity verified; on-chain event reconciliation is not available from the registry-only reader",
+      deviationReason: batchIntegrity.reason ?? "trace integrity verified; on-chain event reconciliation is not available from the registry-only reader",
       timestamp: Date.now(),
       validation,
     };
@@ -698,11 +763,11 @@ async function main(): Promise<void> {
   const reconciliationFailure = Boolean(eventReconciliation?.results.some((result) => result.status !== "ok"));
   const incomplete = !eventReconciliation || Boolean(eventSourceGap) ||
     eventReconciliation.unattributedEventIds.length > 0 ||
-    entries.some((entry) => entry.verdict === "unverifiable");
+    entries.some((entry) => entry.verdict === "unverifiable" || entry.integrity?.merkle === "unavailable");
   const exitCode: 0 | 2 | 3 | 4 = integrityFailure ? 2 : reconciliationFailure ? 3 : incomplete ? 4 : 0;
   const reportSeed = JSON.stringify({
     command, target,
-    traces: entries.map((entry) => ({ traceId: entry.traceId, hash: entry.traceContent.hash, verdict: entry.verdict })),
+    traces: entries.map((entry) => ({ traceId: entry.traceId, hash: entry.traceContent.hash, verdict: entry.verdict, integrity: entry.integrity, batchId: entry.batchId, batchIndex: entry.batchIndex })),
     reconciliation: eventReconciliation?.results,
     unattributedEventIds: eventReconciliation?.unattributedEventIds,
     eventSourceGap,

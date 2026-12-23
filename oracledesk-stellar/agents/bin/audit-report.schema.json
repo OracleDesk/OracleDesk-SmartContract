@@ -159,8 +159,23 @@
                   "bad",
                   "unavailable"
                 ]
+              },
+              "merkle": {
+                "enum": [
+                  "ok",
+                  "unbatched",
+                  "bad",
+                  "unavailable"
+                ]
               }
             }
+          },
+          "batchId": {
+            "type": "string"
+          },
+          "batchIndex": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       }
