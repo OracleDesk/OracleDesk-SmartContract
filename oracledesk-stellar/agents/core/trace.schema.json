@@ -91,6 +91,7 @@
       }
     }
   },
+  "allOf": [{ "if": { "properties": { "schemaVersion": { "const": 3 } }, "required": ["schemaVersion"] }, "then": { "required": ["manifest"] } }],
   "$defs": {
     "fairValueModel": {
       "type": "object",

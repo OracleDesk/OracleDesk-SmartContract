@@ -324,13 +324,14 @@ async function auditTrace(
     // decision, or onChainEffect. Never manufacture a replay result from
     // absent fields: report the verified trace as pending reconciliation
     // until an event source can prove its corresponding on-chain action.
-    const schemaVersion = traceData.schemaVersion === 2 ? "v2" : traceData.schemaVersion === undefined ? "v1" : "invalid";
+    const schemaVersion = traceData.schemaVersion === 3 ? "v3" : traceData.schemaVersion === 2 ? "v2" : traceData.schemaVersion === undefined ? "v1" : "invalid";
     const validEnvelope =
-      (schemaVersion === "v1" || schemaVersion === "v2") &&
+      (schemaVersion === "v1" || schemaVersion === "v2" || schemaVersion === "v3") &&
       typeof traceData.action === "string" &&
       typeof traceData.timestamp === "number" &&
       traceData.inputs !== null &&
-      typeof traceData.inputs === "object";
+      typeof traceData.inputs === "object" &&
+      (schemaVersion !== "v3" || (traceData.manifest !== null && typeof traceData.manifest === "object" && Number.isSafeInteger(traceData.manifest.version) && traceData.manifest.version >= 1 && typeof traceData.manifest.hash === "string" && /^[0-9a-f]{64}$/i.test(traceData.manifest.hash)));
     if (!validEnvelope) {
       return {
         traceId,
