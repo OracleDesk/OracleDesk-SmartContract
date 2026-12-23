@@ -12,44 +12,36 @@ const action = (overrides: Partial<AuditAction> = {}): AuditAction => ({
 });
 
 test("matches a trace published before its corresponding action in the same ledger", () => {
-  const [result] = reconcileAuditEvents([decision()], [action()]);
-  assert.equal(result?.status, "ok");
+  assert.equal(reconcileAuditEvents([decision()], [action()])[0]?.status, "ok");
 });
-
-test("reports an action that precedes its trace", () => {
-  const [result] = reconcileAuditEvents(
+test("reports an action that precedes its trace even when a later action exists", () => {
+  const result = reconcileAuditEvents(
     [decision({ ledger: 11, eventIndex: 1 })],
-    [action({ ledger: 10, eventIndex: 9 })],
+    [action({ actionId: "early", ledger: 10, eventIndex: 9 }), action({ actionId: "later", ledger: 12 })],
   );
-  assert.equal(result?.status, "order_violation");
+  assert.equal(result[0]?.status, "order_violation");
+  assert.equal(result[0]?.actionId, "early");
+  assert.equal(result[1]?.status, "action_without_trace");
 });
-
 test("reports actions without a matching trace", () => {
-  const [result] = reconcileAuditEvents([], [action()]);
-  assert.equal(result?.status, "action_without_trace");
+  assert.equal(reconcileAuditEvents([], [action()])[0]?.status, "action_without_trace");
 });
-
 test("reports traces without an action", () => {
-  const [result] = reconcileAuditEvents([decision()], []);
-  assert.equal(result?.status, "trace_without_action");
+  assert.equal(reconcileAuditEvents([decision()], [])[0]?.status, "trace_without_action");
 });
-
-test("checks side, amount tolerance, and minimum output", () => {
+test("checks action kind, side, amount tolerance, and minimum output", () => {
+  assert.equal(reconcileAuditEvents([decision()], [action({ action: "sell" })])[0]?.status, "mismatch");
   assert.equal(reconcileAuditEvents([decision()], [action({ side: "no" })])[0]?.status, "mismatch");
   assert.equal(reconcileAuditEvents([decision()], [action({ amount: 110n })])[0]?.status, "mismatch");
   assert.equal(reconcileAuditEvents([decision()], [action({ output: 89n })])[0]?.status, "mismatch");
   assert.equal(reconcileAuditEvents([decision()], [action({ amount: 110n })], { amountToleranceBps: 1_000 })[0]?.status, "ok");
 });
-
 test("does not match an action beyond the configured ledger lag", () => {
-  const [result] = reconcileAuditEvents([decision()], [action({ ledger: 111 })], { maxLagLedgers: 100 });
-  assert.equal(result?.status, "trace_without_action");
+  assert.equal(reconcileAuditEvents([decision()], [action({ ledger: 111 })], { maxLagLedgers: 100 })[0]?.status, "trace_without_action");
 });
-
 test("skip decisions do not require an on-chain action", () => {
   assert.deepEqual(reconcileAuditEvents([decision({ action: "skip" })], []), []);
 });
-
 test("rejects invalid matching bounds", () => {
   assert.throws(() => reconcileAuditEvents([], [], { maxLagLedgers: -1 }), RangeError);
   assert.throws(() => reconcileAuditEvents([], [], { amountToleranceBps: 10_001 }), RangeError);
