@@ -1484,3 +1484,31 @@ test("trace settings come from the environment and bad limits stop startup", asy
   await f.close();
   assert.throws(() => createTraceApi({ ...f.options, ...from({ X402_TRACE_MAX_BYTES: "256k" }) }));
 });
+
+test("paid v3 trace responses fail closed when the registry manifest differs", async () => {
+  const manifestHash = "a".repeat(64);
+  const bytesV3 = Buffer.from(JSON.stringify({
+    schemaVersion: 3,
+    agent: "GAGENT",
+    marketId: "7",
+    action: "buy",
+    timestamp: 1,
+    inputs: {},
+    manifest: { version: 2, hash: manifestHash },
+  }));
+  const traceHash = createHash("sha256").update(bytesV3).digest("hex");
+  const f = await fixture({
+    repository: new MapTraceRepository(new Map([
+      ["1", { traceId: "1", traceHash, ipfsCid: "bafy-v3", manifest: { version: 1, hash: "b".repeat(64) } }],
+    ])),
+    fetchImpl: async () => new Response(bytesV3),
+  });
+  try {
+    const [accepted] = requirements(await request(f.app).get("/traces/1"));
+    const response = await request(f.app).get("/traces/1").set("PAYMENT-SIGNATURE", signature(accepted));
+    assert.equal(response.status, 502);
+    assert.equal(response.body.error, "trace_manifest_mismatch");
+  } finally {
+    await f.close();
+  }
+});

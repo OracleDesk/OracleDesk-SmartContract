@@ -439,6 +439,16 @@ async function loadVerifiedTrace(
   } catch {
     throw new X402Error("trace_invalid_json");
   }
+  if (content && typeof content === "object" && (content as { schemaVersion?: unknown }).schemaVersion === 3) {
+    const traceManifest = (content as { manifest?: unknown }).manifest;
+    const registryManifest = record.manifest;
+    if (!traceManifest || typeof traceManifest !== "object" || !registryManifest ||
+        (traceManifest as { version?: unknown }).version !== registryManifest.version ||
+        typeof (traceManifest as { hash?: unknown }).hash !== "string" ||
+        (traceManifest as { hash: string }).hash.toLowerCase().replace(/^0x/, "") !== registryManifest.hash.toLowerCase().replace(/^0x/, "")) {
+      throw new X402Error("trace_manifest_mismatch");
+    }
+  }
   return { record, bytes, content };
 }
 
@@ -993,7 +1003,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           res.status(409).json({ error: "trace_not_valid", verdict: trace.record.verdict.tag });
           return;
         }
-        res.json({ traceId, traceHash: trace.record.traceHash, content: trace.content });
+        res.json({ traceId, traceHash: trace.record.traceHash, content: trace.content, manifest: trace.record.manifest ?? null });
         return;
       }
       const { http, resource, allowed } = payment;
