@@ -5354,6 +5354,27 @@ mod test {
     }
 
     #[test]
+    fn unsigned_and_chained_trace_publication_enforce_manifest_version() {
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[9u8; 32]);
+        let uri = String::from_str(&env, "ipfs://manifest-unsigned");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &uri), 1);
+        let action = TraceAction::ProposeMarket;
+        let first_hash = BytesN::from_array(&env, &[1u8; 32]);
+        let first_uri = String::from_str(&env, "ipfs://trace-first");
+        assert_eq!(client.try_publish_trace_with_manifest(&agent, &NO_MARKET, &action, &first_hash, &first_uri, &2), Err(Ok(Error::ManifestChanged)));
+        let first_id = client.publish_trace_with_manifest(&agent, &NO_MARKET, &action, &first_hash, &first_uri, &1);
+        assert_eq!(client.trace_manifest(&first_id).unwrap().version, 1);
+        let second_hash = BytesN::from_array(&env, &[2u8; 32]);
+        let second_uri = String::from_str(&env, "ipfs://trace-second");
+        let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+        assert_eq!(client.try_publish_chained_trace_with_manifest(&agent, &NO_MARKET, &action, &second_hash, &second_uri, &1, &zero_hash, &2), Err(Ok(Error::ManifestChanged)));
+        let second_id = client.publish_chained_trace_with_manifest(&agent, &NO_MARKET, &action, &second_hash, &second_uri, &1, &zero_hash, &1);
+        assert_eq!(client.trace_manifest(&second_id).unwrap().version, 1);
+    }
+
+    #[test]
     fn signed_trace_is_bound_to_the_expected_manifest_version() {
         use ed25519_dalek::Signer;
         let (env, client, _, agent) = setup();
