@@ -169,3 +169,41 @@ moved guardian power over every open market at once.
 ## Expired operation cleanup
 
 Expired operations are retired through the permissionless `expire_op(id)` entrypoint. `execute(id)` only reports `OperationExpired`; because returning an error rolls back storage writes, it does not attempt cleanup. `expire_op` removes the pending record and emits `OperationExpiredEvent` in a successful invocation, so the cleanup persists.
+
+
+## Addendum: content-addressed operations and atomic batches (#348)
+
+The hash-based API is the preferred interface for new governance operations:
+
+- `hash_operation(call, predecessor, salt)` uses SHA-256 over
+  `oracledesk.timelock.op.v1 || network_id[32] || XDR(timelock Address) ||
+  XDR(Call) || XDR(Option<BytesN<32>>) || XDR(salt)`. The
+  `hash_operation_portable` view omits network and timelock identity for
+  cross-deployment review only; its result is not accepted by scheduling.
+- `hash_batch(calls, predecessor, salt)` uses the separate
+  `oracledesk.timelock.batch.v1` domain and the XDR of the ordered
+  `Vec<Call>`. Call order is part of the id.
+- `schedule_op` and `schedule_batch` store records under the hash. Each call
+  is emitted in `OperationByIdScheduled`, including its arguments, index,
+  predecessor and ETA. The batch ETA uses the **maximum** effective delay
+  across all calls. Current hard bounds are eight calls and 4 KiB encoded XDR
+  per call; the eight-call ceiling remains provisional until the dedicated
+  budget scenario is measured against the built timelock WASM.
+- `execute_op` requires the predecessor, if any, to be in `Done` state.
+  It writes `Done` before invoking the calls and returns a `Vec<Val>`, so
+  unit and non-unit return values are supported. Soroban transaction rollback
+  makes a failed call revert the tombstone and every earlier call in the
+  batch. Each return is emitted in `CallExecuted`.
+- `cancel_op` and `expire_op` leave `Cancelled` tombstones for 365 days;
+  a previously used hash cannot be scheduled again while its tombstone
+  exists. Expiry is a successful permissionless state transition, not a
+  cleanup followed by an error.
+
+The SDK helper in `agents/core/timelock-ops.ts` builds the same ScVal
+struct/map representation and computes deployment-bound and portable ids.
+Its argument values must use the exact Soroban ScVal types the target expects
+(for example, `i128` is not interchangeable with `u64`). The legacy
+sequential `schedule/execute/cancel` surface remains available during
+migration; deployments must not mix legacy numeric ids with hash ids.
+Bindings, the governance wiring script, and the budget baseline must be
+regenerated/updated before this addendum is considered fully rolled out.

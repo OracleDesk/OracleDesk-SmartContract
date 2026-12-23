@@ -24,9 +24,11 @@
 //!   so the emergency key cannot become an instant admin.
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, BytesN, Env,
     Symbol, TryFromVal, Val, Vec,
 };
+use soroban_sdk::xdr::ToXdr;
+use soroban_sdk::IntoVal;
 
 const BUMP_THRESHOLD: u32 = 30 * 17_280;
 const BUMP_TO: u32 = 60 * 17_280;
@@ -113,13 +115,32 @@ pub enum DataKey {
     DefaultDelay,
     Delay(Address, Symbol),
     NextId,
-    Op(u64),
+    Op(u64),\n    OpById(BytesN<32>),
     EmergencyRule(Address, Symbol),
     EmergencyUse(Address, Symbol),
     EmergencyRuleCount,
     EmergencyRuleAt(u32),
     PendingRecovery,
 }
+
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Call { pub target: Address, pub fn_name: Symbol, pub args: Vec<Val> }
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpRecord {
+    pub proposer: Address, pub calls: Vec<Call>, pub predecessor: Option<BytesN<32>>,
+    pub eta: u64, pub expires: u64,
+}
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpState { Pending(OpRecord), Done(u64), Cancelled(u64) }
+pub const MAX_BATCH_CALLS: u32 = 8;
+pub const MAX_CALL_XDR_BYTES: u32 = 4_096;
+const OP_DOMAIN: &[u8] = b"oracledesk.timelock.op.v1";
+const BATCH_DOMAIN: &[u8] = b"oracledesk.timelock.batch.v1";
+const TOMBSTONE_TTL: u32 = 365 * 17_280;
 
 /// Base discriminant for timelock error codes (ADR 0006: 5001..=5999).
 pub const TIMELOCK_ERROR_BASE: u32 = 5000;
@@ -152,7 +173,7 @@ pub enum Error {
     InvalidRoles = 5021,
     NoPendingRecovery = 5022,
     RecoveryNotReady = 5023,
-    InvalidArgs = 5024,
+    InvalidArgs = 5024,\n    OperationExists = 5025,\n    PredecessorNotDone = 5026,\n    BatchTooLarge = 5027,\n    CallTooLarge = 5028,
 }
 
 #[contractevent]
@@ -269,6 +290,23 @@ pub struct AdminTransferred {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminTransferCancelled {}
 
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationByIdScheduled {
+    #[topic] pub id: BytesN<32>, pub index: u32, pub target: Address,
+    pub fn_name: Symbol, pub args: Vec<Val>, pub predecessor: Option<BytesN<32>>, pub eta: u64,
+}
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallExecuted { #[topic] pub id: BytesN<32>, pub index: u32, pub result: Val }
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationByIdCancelled { #[topic] pub id: BytesN<32> }
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationByIdExpired { #[topic] pub id: BytesN<32> }
+
 #[contract]
 pub struct Timelock;
 
@@ -312,6 +350,74 @@ impl Timelock {
         s.set(&DataKey::DefaultDelay, &default_delay);
         s.set(&DataKey::NextId, &0u64);
         s.set(&DataKey::EmergencyRuleCount, &0u32);
+    }
+
+
+    // ----- content-addressed operations (#348) ----------------------------
+
+    pub fn hash_operation(env: Env, call: Call, predecessor: Option<BytesN<32>>, salt: BytesN<32>) -> BytesN<32> {
+        Self::hash_operation_inner(&env, &call, &predecessor, &salt, false)
+    }
+    pub fn hash_operation_portable(env: Env, call: Call, predecessor: Option<BytesN<32>>, salt: BytesN<32>) -> BytesN<32> {
+        Self::hash_operation_inner(&env, &call, &predecessor, &salt, true)
+    }
+    pub fn hash_batch(env: Env, calls: Vec<Call>, predecessor: Option<BytesN<32>>, salt: BytesN<32>) -> Result<BytesN<32>, Error> {
+        Self::validate_calls(&env, &calls)?;
+        Ok(Self::hash_calls_inner(&env, &calls, &predecessor, &salt, false))
+    }
+    pub fn schedule_op(env: Env, call: Call, predecessor: Option<BytesN<32>>, salt: BytesN<32>) -> Result<BytesN<32>, Error> {
+        let calls = Vec::from_array(&env, [call]);
+        Self::schedule_calls(env, calls, predecessor, salt, false)
+    }
+    pub fn schedule_batch(env: Env, calls: Vec<Call>, predecessor: Option<BytesN<32>>, salt: BytesN<32>) -> Result<BytesN<32>, Error> {
+        Self::schedule_calls(env, calls, predecessor, salt, true)
+    }
+    pub fn execute_op(env: Env, id: BytesN<32>) -> Result<Vec<Val>, Error> {
+        let key = DataKey::OpById(id.clone());
+        let state: OpState = env.storage().persistent().get(&key).ok_or(Error::OperationNotFound)?;
+        let record = match state { OpState::Pending(record) => record, _ => return Err(Error::OperationNotPending) };
+        let roles = Self::roles(env.clone())?;
+        if let Some(executor) = roles.executor { executor.require_auth(); }
+        let now = env.ledger().timestamp();
+        if now < record.eta { return Err(Error::OperationNotReady); }
+        if now > record.expires { return Err(Error::OperationExpired); }
+        if let Some(predecessor) = record.predecessor.clone() {
+            let predecessor_state: Option<OpState> = env.storage().persistent().get(&DataKey::OpById(predecessor));
+            if !matches!(predecessor_state, Some(OpState::Done(_))) { return Err(Error::PredecessorNotDone); }
+        }
+        env.storage().persistent().set(&key, &OpState::Done(now));
+        env.storage().persistent().extend_ttl(&key, BUMP_THRESHOLD, TOMBSTONE_TTL);
+        let mut results = Vec::new(&env);
+        for (index, call) in record.calls.iter().enumerate() {
+            let result = Self::invoke_operation_call(&env, &call)?;
+            CallExecuted { id: id.clone(), index: index as u32, result: result.clone() }.publish(&env);
+            results.push_back(result);
+        }
+        Ok(results)
+    }
+    pub fn cancel_op(env: Env, id: BytesN<32>) -> Result<(), Error> {
+        let key = DataKey::OpById(id.clone());
+        let state: OpState = env.storage().persistent().get(&key).ok_or(Error::OperationNotFound)?;
+        if !matches!(state, OpState::Pending(_)) { return Err(Error::OperationNotPending); }
+        let roles = Self::roles(env.clone())?;
+        roles.canceller.require_auth();
+        env.storage().persistent().set(&key, &OpState::Cancelled(env.ledger().timestamp()));
+        env.storage().persistent().extend_ttl(&key, BUMP_THRESHOLD, TOMBSTONE_TTL);
+        OperationByIdCancelled { id }.publish(&env);
+        Ok(())
+    }
+    pub fn expire_op(env: Env, id: BytesN<32>) -> Result<(), Error> {
+        let key = DataKey::OpById(id.clone());
+        let state: OpState = env.storage().persistent().get(&key).ok_or(Error::OperationNotFound)?;
+        let record = match state { OpState::Pending(record) => record, _ => return Err(Error::OperationNotPending) };
+        if env.ledger().timestamp() <= record.expires { return Err(Error::OperationNotPending); }
+        env.storage().persistent().set(&key, &OpState::Cancelled(env.ledger().timestamp()));
+        env.storage().persistent().extend_ttl(&key, BUMP_THRESHOLD, TOMBSTONE_TTL);
+        OperationByIdExpired { id }.publish(&env);
+        Ok(())
+    }
+    pub fn operation_state(env: Env, id: BytesN<32>) -> Option<OpState> {
+        env.storage().persistent().get(&DataKey::OpById(id))
     }
 
     // ----- scheduling -----------------------------------------------------
@@ -505,7 +611,7 @@ impl Timelock {
 
     /// Retires an expired operation. This is permissionless and returns
     /// success so the removal and audit event persist on-ledger.
-    pub fn expire_op(env: Env, id: u64) -> Result<(), Error> {
+    pub fn expire_legacy_op(env: Env, id: u64) -> Result<(), Error> {
         let op: Operation = Self::load_op(&env, id)?;
         if env.ledger().timestamp() <= op.expires {
             return Err(Error::OperationNotPending);
@@ -1103,6 +1209,102 @@ impl Timelock {
         }
     }
 
+
+    fn hash_operation_inner(env: &Env, call: &Call, predecessor: &Option<BytesN<32>>, salt: &BytesN<32>, portable: bool) -> BytesN<32> {
+        let mut preimage = Bytes::from_slice(env, OP_DOMAIN);
+        if !portable {
+            preimage.append(&env.ledger().network_id().into_bytes());
+            preimage.append(&env.current_contract_address().to_xdr(env));
+        }
+        preimage.append(&call.clone().to_xdr(env));
+        preimage.append(&predecessor.clone().to_xdr(env));
+        preimage.append(&salt.clone().to_xdr(env));
+        env.crypto().sha256(&preimage).to_bytes()
+    }
+    fn hash_calls_inner(env: &Env, calls: &Vec<Call>, predecessor: &Option<BytesN<32>>, salt: &BytesN<32>, portable: bool) -> BytesN<32> {
+        let mut preimage = Bytes::from_slice(env, BATCH_DOMAIN);
+        if !portable {
+            preimage.append(&env.ledger().network_id().into_bytes());
+            preimage.append(&env.current_contract_address().to_xdr(env));
+        }
+        preimage.append(&calls.clone().to_xdr(env));
+        preimage.append(&predecessor.clone().to_xdr(env));
+        preimage.append(&salt.clone().to_xdr(env));
+        env.crypto().sha256(&preimage).to_bytes()
+    }
+    fn validate_calls(env: &Env, calls: &Vec<Call>) -> Result<(), Error> {
+        if calls.is_empty() || calls.len() > MAX_BATCH_CALLS { return Err(Error::BatchTooLarge); }
+        for call in calls.iter() {
+            if call.clone().to_xdr(env).len() > MAX_CALL_XDR_BYTES { return Err(Error::CallTooLarge); }
+        }
+        Ok(())
+    }
+    fn schedule_calls(env: Env, calls: Vec<Call>, predecessor: Option<BytesN<32>>, salt: BytesN<32>, batch: bool) -> Result<BytesN<32>, Error> {
+        Self::validate_calls(&env, &calls)?;
+        let roles = Self::roles(env.clone())?;
+        roles.proposer.require_auth();
+        let id = if batch {
+            Self::hash_calls_inner(&env, &calls, &predecessor, &salt, false)
+        } else {
+            Self::hash_operation_inner(&env, &calls.get(0).ok_or(Error::InvalidArgs)?, &predecessor, &salt, false)
+        };
+        let key = DataKey::OpById(id.clone());
+        if env.storage().persistent().has(&key) { return Err(Error::OperationExists); }
+        let mut delay = 0u64;
+        for call in calls.iter() {
+            let candidate = Self::effective_delay(&env, &call.target, &call.fn_name);
+            if candidate > delay { delay = candidate; }
+        }
+        let now = env.ledger().timestamp();
+        let eta = now.checked_add(delay).ok_or(Error::InvalidConfig)?;
+        let expires = eta.checked_add(EXECUTION_GRACE).ok_or(Error::InvalidConfig)?;
+        let record = OpRecord { proposer: roles.proposer, calls: calls.clone(), predecessor: predecessor.clone(), eta, expires };
+        env.storage().persistent().set(&key, &OpState::Pending(record));
+        env.storage().persistent().extend_ttl(&key, BUMP_THRESHOLD, TOMBSTONE_TTL);
+        for (index, call) in calls.iter().enumerate() {
+            OperationByIdScheduled { id: id.clone(), index: index as u32, target: call.target, fn_name: call.fn_name,
+                args: call.args, predecessor: predecessor.clone(), eta }.publish(&env);
+        }
+        Ok(id)
+    }
+    fn invoke_operation_call(env: &Env, call: &Call) -> Result<Val, Error> {
+        if call.target != env.current_contract_address() {
+            return Ok(env.invoke_contract::<Val>(&call.target, &call.fn_name, call.args.clone()));
+        }
+        let name = call.fn_name.clone();
+        if name == Symbol::new(env, "set_default_delay") {
+            let raw = call.args.get(0).ok_or(Error::InvalidArgs)?;
+            let delay = u64::try_from_val(env, &raw).map_err(|_| Error::InvalidArgs)?;
+            Self::apply_default_delay(env, delay, true)?;
+        } else if name == Symbol::new(env, "set_roles") {
+            let proposer = Address::try_from_val(env, &call.args.get(0).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            let canceller = Address::try_from_val(env, &call.args.get(1).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            let executor = Option::<Address>::try_from_val(env, &call.args.get(2).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            let emergency = Option::<Address>::try_from_val(env, &call.args.get(3).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            Self::apply_roles(env, Roles { proposer, canceller, executor, emergency }, true)?;
+        } else if name == Symbol::new(env, "set_delay") {
+            let target = Address::try_from_val(env, &call.args.get(0).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            let fn_name = Symbol::try_from_val(env, &call.args.get(1).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            let delay = Option::<u64>::try_from_val(env, &call.args.get(2).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            Self::apply_delay(env, target, fn_name, delay, true)?;
+        } else if name == Symbol::new(env, "propose_admin") {
+            let new_admin = Address::try_from_val(env, &call.args.get(0).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            Self::apply_propose_admin(env, new_admin, true)?;
+        } else if name == Symbol::new(env, "set_emergency_rule") {
+            let raw = call.args.get(0).ok_or(Error::InvalidArgs)?;
+            let rule = EmergencyRule::try_from_val(env, &raw).map_err(|_| Error::InvalidEmergencyRule)?;
+            Self::apply_emergency_rule(env, rule, true)?;
+        } else if name == Symbol::new(env, "renew_emergency_rule") {
+            let target = Address::try_from_val(env, &call.args.get(0).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            let fn_name = Symbol::try_from_val(env, &call.args.get(1).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            let expires_at = u64::try_from_val(env, &call.args.get(2).ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+            Self::apply_renew_emergency_rule(env, target, fn_name, expires_at, true)?;
+        } else {
+            return Err(Error::SelfCallUnsupported);
+        }
+        Ok(().into_val(env))
+    }
+
     fn load_op(env: &Env, id: u64) -> Result<Operation, Error> {
         env.storage()
             .persistent()
@@ -1182,6 +1384,10 @@ mod test {
         }
 
         pub fn cancel_proposal(_env: Env, _market_id: u64, _reason: u32) {}
+
+        pub fn return_i128(_env: Env, value: i128) -> i128 { value }
+
+        pub fn fail(_env: Env) { panic!("forced target failure"); }
     }
 
     #[allow(dead_code)]
@@ -1233,6 +1439,109 @@ mod test {
 
     fn args_bool(env: &Env, value: bool) -> Vec<Val> {
         Vec::from_array(env, [value.into_val(env)])
+    }
+
+
+    fn salt(env: &Env, byte: u8) -> BytesN<32> { BytesN::from_array(env, &[byte; 32]) }
+    fn call(target: &Address, env: &Env, name: &str, args: Vec<Val>) -> Call {
+        Call { target: target.clone(), fn_name: Symbol::new(env, name), args }
+    }
+
+    #[test]
+    fn content_hash_is_stable_salted_and_deployment_bound() {
+        let f = fixture();
+        let c = call(&f.target.address, &f.env, "return_i128", Vec::from_array(&f.env, [17i128.into_val(&f.env)]));
+        let first = f.timelock.hash_operation(&c, &None, &salt(&f.env, 1));
+        assert_eq!(first, f.timelock.hash_operation(&c, &None, &salt(&f.env, 1)));
+        assert_ne!(first, f.timelock.hash_operation(&c, &None, &salt(&f.env, 2)));
+        assert_ne!(first, f.timelock.hash_operation_portable(&c, &None, &salt(&f.env, 1)));
+        let other = f.env.register(Timelock, TimelockArgs::__constructor(&f.admin, &f.proposer, &f.canceller, &f.executor, &f.emergency, &MIN_DELAY));
+        let other_client = TimelockClient::new(&f.env, &other);
+        assert_ne!(first, other_client.hash_operation(&c, &None, &salt(&f.env, 1)));
+    }
+
+    #[test]
+    fn content_addressed_operation_executes_non_unit_return_values() {
+        let f = fixture();
+        let c = call(&f.target.address, &f.env, "return_i128", Vec::from_array(&f.env, [123i128.into_val(&f.env)]));
+        let id = f.timelock.schedule_op(&c, &None, &salt(&f.env, 3));
+        assert_eq!(f.timelock.hash_operation(&c, &None, &salt(&f.env, 3)), id);
+        f.env.ledger().set_timestamp(f.env.ledger().timestamp() + MIN_DELAY);
+        let values = f.timelock.execute_op(&id);
+        assert_eq!(values.len(), 1);
+        assert_eq!(i128::try_from_val(&f.env, &values.get(0).unwrap()).unwrap(), 123);
+        assert!(matches!(f.timelock.operation_state(&id), Some(OpState::Done(_))));
+        assert_eq!(f.timelock.try_execute_op(&id), Err(Ok(Error::OperationNotPending)));
+    }
+
+    #[test]
+    fn predecessor_is_enforced_and_batches_are_atomic() {
+        let f = fixture();
+        let first_call = call(&f.target.address, &f.env, "set_paused", args_bool(&f.env, true));
+        let first = f.timelock.schedule_op(&first_call, &None, &salt(&f.env, 4));
+        let next_call = call(&f.target.address, &f.env, "return_i128", Vec::from_array(&f.env, [9i128.into_val(&f.env)]));
+        let next = f.timelock.schedule_op(&next_call, &Some(first.clone()), &salt(&f.env, 5));
+        f.env.ledger().set_timestamp(f.env.ledger().timestamp() + MIN_DELAY);
+        assert_eq!(f.timelock.try_execute_op(&next), Err(Ok(Error::PredecessorNotDone)));
+        f.timelock.execute_op(&first);
+        assert!(f.target.paused());
+        assert_eq!(f.timelock.execute_op(&next).len(), 1);
+
+        let batch = Vec::from_array(&f.env, [
+            call(&f.target.address, &f.env, "set_paused", args_bool(&f.env, false)),
+            call(&f.target.address, &f.env, "fail", Vec::new(&f.env)),
+        ]);
+        let batch_id = f.timelock.schedule_batch(&batch, &None, &salt(&f.env, 6));
+        f.env.ledger().set_timestamp(f.env.ledger().timestamp() + MIN_DELAY);
+        assert!(f.timelock.try_execute_op(&batch_id).is_err());
+        assert!(f.target.paused(), "first call must roll back when second call fails");
+        assert!(matches!(f.timelock.operation_state(&batch_id), Some(OpState::Pending(_))));
+    }
+
+    #[test]
+    fn cancelled_hash_id_cannot_be_reused() {
+        let f = fixture();
+        let c = call(&f.target.address, &f.env, "return_i128", Vec::from_array(&f.env, [1i128.into_val(&f.env)]));
+        let id = f.timelock.schedule_op(&c, &None, &salt(&f.env, 7));
+        f.timelock.cancel_op(&id);
+        assert!(matches!(f.timelock.operation_state(&id), Some(OpState::Cancelled(_))));
+        assert_eq!(f.timelock.try_schedule_op(&c, &None, &salt(&f.env, 7)), Err(Ok(Error::OperationExists)));
+    }
+
+
+    #[test]
+    fn hashed_operation_expiry_persists_as_a_tombstone() {
+        let f = fixture();
+        let c = call(&f.target.address, &f.env, "return_i128", Vec::from_array(&f.env, [2i128.into_val(&f.env)]));
+        let id = f.timelock.schedule_op(&c, &None, &salt(&f.env, 8));
+        f.env.ledger().set_timestamp(f.env.ledger().timestamp() + MIN_DELAY + EXECUTION_GRACE + 1);
+        assert_eq!(f.timelock.try_execute_op(&id), Err(Ok(Error::OperationExpired)));
+        f.timelock.expire_op(&id);
+        assert!(matches!(f.timelock.operation_state(&id), Some(OpState::Cancelled(_))));
+        assert_eq!(f.timelock.try_schedule_op(&c, &None, &salt(&f.env, 8)), Err(Ok(Error::OperationExists)));
+    }
+
+
+    #[test]
+    fn batch_delay_uses_the_maximum_call_override_and_enforces_the_limit() {
+        let f = fixture();
+        let slow = Symbol::new(&f.env, "return_i128");
+        f.timelock.set_delay(&f.target.address, &slow, &Some(MIN_DELAY * 2));
+        let calls = Vec::from_array(&f.env, [
+            call(&f.target.address, &f.env, "set_paused", args_bool(&f.env, true)),
+            call(&f.target.address, &f.env, "return_i128", Vec::from_array(&f.env, [1i128.into_val(&f.env)])),
+        ]);
+        let id = f.timelock.schedule_batch(&calls, &None, &salt(&f.env, 9));
+        let state = f.timelock.operation_state(&id).unwrap();
+        let eta = match state { OpState::Pending(record) => record.eta, _ => panic!("expected pending") };
+        assert_eq!(eta, f.env.ledger().timestamp() + MIN_DELAY * 2);
+
+        let too_many = Vec::from_array(&f.env, [
+            calls.get(0).unwrap(), calls.get(0).unwrap(), calls.get(0).unwrap(), calls.get(0).unwrap(),
+            calls.get(0).unwrap(), calls.get(0).unwrap(), calls.get(0).unwrap(), calls.get(0).unwrap(),
+            calls.get(0).unwrap(),
+        ]);
+        assert_eq!(f.timelock.try_schedule_batch(&too_many, &None, &salt(&f.env, 10)), Err(Ok(Error::BatchTooLarge)));
     }
 
     #[test]
@@ -1320,7 +1629,7 @@ mod test {
         assert!(f.timelock.operation(&id).is_some());
 
         // Expiry is a successful permissionless state transition.
-        f.timelock.expire_op(&id);
+        f.timelock.expire_legacy_op(&id);
         assert_eq!(f.timelock.operation(&id), None);
         assert_eq!(
             f.timelock.try_execute(&id),
