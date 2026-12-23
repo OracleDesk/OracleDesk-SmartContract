@@ -668,6 +668,7 @@ pub enum Error {
     ManifestUnchanged = 3067,
     ManifestRequired = 3068,
     ManifestChanged = 3069,
+    ManifestVersionOverflow = 3070,
 }
 
 #[contractevent]
@@ -1000,7 +1001,7 @@ impl ReasoningRegistry {
         if uri.len() > MAX_CID_LEN { return Err(Error::CidTooLong); }
         let previous: Option<ManifestRecord> = env.storage().persistent().get(&DataKey::ManifestHead(agent.clone()));
         if let Some(head) = previous.as_ref() { if head.hash == hash { return Err(Error::ManifestUnchanged); } }
-        let version = previous.map_or(1, |head| head.version.saturating_add(1));
+        let version = match previous { Some(head) => head.version.checked_add(1).ok_or(Error::ManifestVersionOverflow)?, None => 1 };
         let manifest = ManifestRecord { hash: hash.clone(), uri, version, committed_at: env.ledger().timestamp(), ledger: env.ledger().sequence() };
         let target = ttl::long_lived_target(&env);
         Self::put_class(&env, &DataKey::Manifest(agent.clone(), version), &manifest, target);
