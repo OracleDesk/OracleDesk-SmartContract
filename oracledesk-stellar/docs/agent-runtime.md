@@ -735,3 +735,33 @@ The startup coordinator in `agents/runtime/manifest.ts` compares this digest wit
 The coordinator is adapter-agnostic so runtime policy can be tested with fake RPC. Until registry WASM and generated bindings expose the new manifest entrypoints, do not enable auto-commit in a live deployment. A v3 trace must carry `{version, hash}` and verifiers must compare both fields to `trace_manifest(trace_id)`; an absent registry record is not a valid binding.
 
 Upgrade procedure: deploy the registry build with manifest entrypoints, regenerate and install the registry binding, commit the current manifest, then restart the agent. If the engine changes, commit the new manifest before starting the new process. Set `MANIFEST_AUTO_COMMIT=1` only for a controlled rollout where the operator intends the running engine to become the committed head.
+
+
+## Trace audit CLI (#345)
+
+The audit CLI verifies the canonical trace hash and content-addressed CID, checks
+registry verdicts and manifest bindings, and reconciles trace decisions against
+market-core and treasury events. It does not re-execute strategies: a trace with
+no available action evidence remains explicitly unverifiable rather than being
+treated as a successful trade.
+
+```bash
+# Audit one trace, all traces for a market, or all traces for an agent
+npx tsx bin/audit.ts trace <trace-id>
+npx tsx bin/audit.ts market <market-id> --events rpc:<from-ledger>:<to-ledger>
+npx tsx bin/audit.ts agent <agent-address> --events file:<decoded-events.jsonl>
+
+# Export decoded events and treasury transaction-call attribution for later audits
+npx tsx bin/audit.ts export-events <from-ledger> <to-ledger> [events.jsonl]
+
+# Verify a signed report (AUDIT_REPORT_SIGNING_SECRET signs when set)
+npx tsx bin/audit.ts verify-report <audit-report.json>
+```
+
+Event logs must include decoded contract events and the `TransactionCall` records
+produced by `export-events`; those records retain the transaction envelope's
+agent, market, action, side and amount. RPC retention gaps and missing envelope
+attribution are reported as incomplete evidence. Exit codes are 0 for a clean
+audit, 2 for integrity/signature failures, 3 for reconciliation failures, and 4
+when required evidence is incomplete. Reports use version 1 and include a
+stable report identifier and optional Ed25519 signature.

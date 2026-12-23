@@ -1696,6 +1696,18 @@ export class StellarAdapter {
   }
 
   /** Number of trace ids that have been allocated. Simulation-only read. */
+  /** Number of traces indexed for an agent. */
+  async agentTraceCount(agent: string): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt((await client.agent_trace_count({ agent })).result);
+  }
+
+  /** Trace id at an agent's stable publish-order index. */
+  async agentTraceAt(agent: string, index: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt(unwrapContractResult("agent_trace_at", (await client.agent_trace_at({ agent, index })).result) as unknown as bigint);
+  }
+
   async traceCount(): Promise<bigint> {
     const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     return BigInt((await client.trace_count({})).result);

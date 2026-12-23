@@ -7,6 +7,7 @@
  * Usage:
  *   ./agents/bin/audit.ts trace <traceId>
  *   ./agents/bin/audit.ts market <marketId> [--agent <address>]
+ *   ./agents/bin/audit.ts agent <address> [--from <ledger> --to <ledger>]
  *   ./agents/bin/audit.ts chain <agent>
  *   ./agents/bin/audit.ts export-events <startLedger> <endLedger> [file]
  *   ./agents/bin/audit.ts verify-report <file>
@@ -37,6 +38,7 @@ export interface AuditTraceRecord {
 export interface AuditTraceRepository {
   get(traceId: string): Promise<AuditTraceRecord | undefined>;
   listMarket?(marketId: string): Promise<string[]>;
+  listAgent?(agent: string): Promise<string[]>;
 }
 
 export interface AuditEntry {
@@ -127,6 +129,12 @@ export async function loadTraceRepository(): Promise<AuditTraceRepository> {
       }
       const metadata = await adapter.traceMetadata(id);
       return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash, verdict: metadata.verdict };
+    },
+    async listAgent(agent: string): Promise<string[]> {
+      const count = await adapter.agentTraceCount(agent);
+      const traceIds: string[] = [];
+      for (let index = 0n; index < count; index += 1n) traceIds.push((await adapter.agentTraceAt(agent, index)).toString());
+      return traceIds;
     },
     async listMarket(marketId: string): Promise<string[]> {
       const id = BigInt(marketId);
@@ -413,7 +421,7 @@ function parseEventLog(path: string): OracleDeskEvent[] {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length < 2) {
-    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent>) [--events file:<decoded-jsonl>]");
+    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | agent <address> | chain <agent>) [--events file:<decoded-jsonl>]");
     process.exit(1);
   }
 
@@ -436,6 +444,11 @@ async function main(): Promise<void> {
   } else if (command === "market") {
     if (!repository.listMarket) throw new Error("registry reader does not support market trace enumeration");
     const traceIds = await repository.listMarket(target);
+    for (const traceId of traceIds) entries.push(await auditTrace(traceId, repository, ipfsGateway));
+    entries.sort((a, b) => BigInt(a.traceId) < BigInt(b.traceId) ? -1 : BigInt(a.traceId) > BigInt(b.traceId) ? 1 : 0);
+  } else if (command === "agent") {
+    if (!repository.listAgent) throw new Error("registry reader does not support agent trace enumeration");
+    const traceIds = await repository.listAgent(target);
     for (const traceId of traceIds) entries.push(await auditTrace(traceId, repository, ipfsGateway));
     entries.sort((a, b) => BigInt(a.traceId) < BigInt(b.traceId) ? -1 : BigInt(a.traceId) > BigInt(b.traceId) ? 1 : 0);
   } else {
