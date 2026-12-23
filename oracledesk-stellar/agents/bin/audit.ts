@@ -34,6 +34,7 @@ export interface AuditTraceRecord {
 }
 export interface AuditTraceRepository {
   get(traceId: string): Promise<AuditTraceRecord | undefined>;
+  listMarket?(marketId: string): Promise<string[]>;
 }
 
 export interface AuditEntry {
@@ -120,7 +121,16 @@ export async function loadTraceRepository(): Promise<AuditTraceRepository> {
         return undefined;
       }
       const metadata = await adapter.traceMetadata(id);
-      return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash };
+      return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash, verdict: metadata.verdict };
+    },
+    async listMarket(marketId: string): Promise<string[]> {
+      const id = BigInt(marketId);
+      const count = await adapter.marketTraceCount(id);
+      const traceIds: string[] = [];
+      for (let index = 0n; index < count; index += 1n) {
+        traceIds.push((await adapter.marketTraceAt(id, index)).toString());
+      }
+      return traceIds;
     },
   };
 }
@@ -396,8 +406,10 @@ async function main(): Promise<void> {
     const entry = await auditTrace(target, repository, ipfsGateway);
     entries.push(entry);
   } else if (command === "market") {
-    // In production, enumerate traces for market using repository
-    console.log(`auditing market ${target}`);
+    if (!repository.listMarket) throw new Error("registry reader does not support market trace enumeration");
+    const traceIds = await repository.listMarket(target);
+    for (const traceId of traceIds) entries.push(await auditTrace(traceId, repository, ipfsGateway));
+    entries.sort((a, b) => BigInt(a.traceId) < BigInt(b.traceId) ? -1 : BigInt(a.traceId) > BigInt(b.traceId) ? 1 : 0);
   } else {
     console.error(`unknown command: ${command}`);
     process.exit(1);

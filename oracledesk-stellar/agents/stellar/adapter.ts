@@ -188,6 +188,9 @@ type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   availability_reporter: DynamicContractMethod;
   get_trace: DynamicContractMethod;
   trace_count: DynamicContractMethod;
+  trace_verdict: DynamicContractMethod;
+  market_trace_count: DynamicContractMethod;
+  market_trace_at: DynamicContractMethod;
 };
 
 /**
@@ -1609,13 +1612,33 @@ export class StellarAdapter {
   }
 
   /** CID and on-chain plaintext hash used by the availability probe (#325). */
-  async traceMetadata(traceId: bigint): Promise<{ cid: string; traceHash: string }> {
+  async traceMetadata(traceId: bigint): Promise<{ cid: string; traceHash: string; verdict?: { tag: string } }> {
     const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     const t = unwrapContractResult("get_trace", (await client.get_trace({ trace_id: traceId })).result) as {
       ipfs_cid: string;
       trace_hash: Uint8Array;
     };
-    return { cid: t.ipfs_cid, traceHash: Buffer.from(t.trace_hash).toString("hex") };
+    const traceHash = Buffer.from(t.trace_hash);
+    const rawVerdict = unwrapContractResult(
+      "trace_verdict",
+      (await client.trace_verdict({ trace_id: traceId, received_hash: traceHash })).result,
+    ) as { tag: string };
+    return { cid: t.ipfs_cid, traceHash: traceHash.toString("hex"), verdict: { tag: rawVerdict.tag } };
+  }
+
+  /** Number of registry traces indexed for a market. */
+  async marketTraceCount(marketId: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt((await client.market_trace_count({ market_id: marketId })).result);
+  }
+
+  /** Trace id at a market's stable index. */
+  async marketTraceAt(marketId: bigint, index: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt(unwrapContractResult(
+      "market_trace_at",
+      (await client.market_trace_at({ market_id: marketId, index })).result,
+    ) as unknown as bigint);
   }
 
   /** Number of trace ids that have been allocated. Simulation-only read. */
