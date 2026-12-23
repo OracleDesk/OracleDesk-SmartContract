@@ -720,3 +720,18 @@ leg and unwind through the treasury's bounded entrypoints —
   fallback (`router:done` / `router:failed` journal steps).
 - **agentd.** `npm run agentd -- --tasks arbitrage` runs the task; it is
   registered but off unless `ARB_ENABLED=1`.
+
+
+## Agent manifest enforcement (#347)
+
+`agents/core/manifest.ts` builds the v1 engine identity from the strategy name/version and source commit, optional model identity, prompt-template digest, an allow-listed and secret-redacted decision configuration, Node version, and lockfile digest. The commitment is domain-separated:
+
+```text
+sha256("oracledesk.manifest.v1" || canonicalize(manifest))
+```
+
+The startup coordinator in `agents/runtime/manifest.ts` compares this digest with `manifest_head(agent)`. A matching head returns its version. A missing or changed head fails closed unless auto-commit is explicitly enabled; auto-commit uploads canonical manifest JSON to the configured `TraceStore`, commits the digest, and reads the head back to confirm it. A commit that cannot be confirmed prevents startup.
+
+The coordinator is adapter-agnostic so runtime policy can be tested with fake RPC. Until registry WASM and generated bindings expose the new manifest entrypoints, do not enable auto-commit in a live deployment. A v3 trace must carry `{version, hash}` and verifiers must compare both fields to `trace_manifest(trace_id)`; an absent registry record is not a valid binding.
+
+Upgrade procedure: deploy the registry build with manifest entrypoints, regenerate and install the registry binding, commit the current manifest, then restart the agent. If the engine changes, commit the new manifest before starting the new process. Set `MANIFEST_AUTO_COMMIT=1` only for a controlled rollout where the operator intends the running engine to become the committed head.

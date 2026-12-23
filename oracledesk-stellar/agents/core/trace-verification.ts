@@ -25,6 +25,8 @@ export interface TraceRecord {
   action?: string;
   /** #299: verdict from the registry's `trace_verdict`, if available. */
   verdict?: TraceVerdict;
+  /** #347: registry manifest version and digest in force at publication. */
+  manifest?: { version: number; hash: string; uri?: string };
 }
 
 export function sha256Hex(content: Uint8Array): string {
