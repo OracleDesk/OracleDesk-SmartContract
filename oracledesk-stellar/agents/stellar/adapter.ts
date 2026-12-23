@@ -1765,7 +1765,7 @@ export class StellarAdapter {
       agent: string; root: Buffer; leaf_count: number; manifest_cid: string; published_at: bigint;
     };
     return {
-      agent: batch.agent, root: Buffer.from(batch.root), leafCount: Number(batch.leaf_count),
+      agent: String(batch.agent), root: Buffer.from(batch.root), leafCount: Number(batch.leaf_count),
       manifestCid: batch.manifest_cid, publishedAt: BigInt(batch.published_at),
     };
   }
