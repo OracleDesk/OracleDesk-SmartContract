@@ -2355,6 +2355,94 @@ impl ReasoningRegistry {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_chained_trace_signed_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        signing_key: BytesN<32>,
+        signature: BytesN<64>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        ttl::bump_instance(&env);
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
+        Self::check_head(&env, &agent, expected_seq, &prev_trace_hash)?;
+
+        let keys: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AgentSigningKeys(agent.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut is_active = false;
+        for k in keys.iter() {
+            if k == signing_key {
+                is_active = true;
+                break;
+            }
+        }
+        if !is_active {
+            return Err(Error::InvalidKey);
+        }
+
+        let msg = Self::trace_attestation_message(
+            &env,
+            &agent,
+            market_id,
+            &action,
+            &trace_hash,
+        );
+        env.crypto().ed25519_verify(&signing_key, &msg, &signature);
+
+        let (id, target) = Self::write_trace(
+            &env,
+            agent.clone(),
+            market_id,
+            action,
+            trace_hash.clone(),
+            ipfs_cid,
+        )?;
+        Self::advance_chain(
+            &env,
+            &agent,
+            id,
+            target,
+            expected_seq,
+            prev_trace_hash,
+            trace_hash,
+        );
+
+        let sig_key = DataKey::TraceSignature(id);
+        Self::put_class(&env, &sig_key, &(signing_key.clone(), signature), target);
+
+        // #299: index this trace under the signing key for paged revocation views.
+        let count_key = DataKey::KeyTraceCount(signing_key.clone());
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        Self::put_class(
+            &env,
+            &DataKey::KeyTraceAt(signing_key.clone(), count),
+            &id,
+            target,
+        );
+        Self::put_class(&env, &count_key, &(count + 1), target);
+
+        TraceSigned {
+            trace_id: id,
+            agent,
+            signing_key,
+        }
+        .publish(&env);
+
+        Ok(id)
+    }
+
     pub fn get_trace_signature(env: Env, trace_id: u64) -> Option<(BytesN<32>, BytesN<64>)> {
         env.storage()
             .persistent()
@@ -5204,6 +5292,44 @@ mod test {
         assert_eq!(head.head_trace_id, Some(id));
         assert_eq!(client.get_trace_link(&id).unwrap().prev_trace_hash, h1);
         assert_eq!(client.get_trace_signature(&id).unwrap().0, pk);
+    }
+
+
+    #[test]
+    fn chained_signed_trace_is_bound_to_the_expected_manifest_version() {
+        use ed25519_dalek::Signer;
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[9u8; 32]);
+        let manifest_uri = String::from_str(&env, "ipfs://manifest");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &manifest_uri), 1);
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let pk = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let bind = env.as_contract(&client.address, || ReasoningRegistry::key_bind_message(&env, &agent, &pk));
+        client.add_signing_key(&agent, &pk, &BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&bind)).to_bytes()));
+
+        let genesis = BytesN::from_array(&env, &[0u8; 32]);
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        let action = TraceAction::ProposeMarket;
+        let message = env.as_contract(&client.address, || ReasoningRegistry::trace_attestation_message(&env, &agent, NO_MARKET, &action, &hash));
+        let signature = BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&message)).to_bytes());
+        let trace_uri = String::from_str(&env, "ipfs://trace");
+        let expected_seq = 1u64;
+        let args = (&agent, &NO_MARKET, &action, &hash, &trace_uri, &expected_seq, &genesis, &pk, &signature);
+        assert_eq!(
+            client.try_publish_chained_trace_signed_with_manifest(
+                args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, &2,
+            ),
+            Err(Ok(Error::ManifestChanged)),
+        );
+        assert_eq!(client.agent_chain_head(&agent).seq, 0);
+        let id = client.publish_chained_trace_signed_with_manifest(
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, &1,
+        );
+        let record = client.trace_manifest(&id).unwrap();
+        assert_eq!(record.version, 1);
+        assert_eq!(record.hash, manifest_hash);
     }
 
     #[test]

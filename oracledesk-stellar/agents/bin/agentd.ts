@@ -25,6 +25,7 @@
 import "dotenv/config";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";

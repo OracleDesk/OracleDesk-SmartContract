@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reconcileDecodedEvents } from "./audit-events.js";
+import { reconcileDecodedEvents, type AuditTransactionCall } from "./audit-events.js";
 import type { OracleDeskEvent } from "./events/decode.js";
 import type { AuditEntry } from "../bin/audit.js";
 
@@ -26,4 +26,34 @@ test("does not guess the agent for a trade without a treasury authorization enve
   const result = reconcileDecodedEvents([trace, trade], [auditEntry]);
   assert.deepEqual(result.unattributedEventIds, ["20-3-0"]);
   assert.equal(result.results.length, 0);
+});
+
+test("attributes sells from treasury transaction-envelope arguments", () => {
+  const sellTrace: OracleDeskEvent = { ...trace, action: "sell" };
+  const sellTrade: OracleDeskEvent = { ...trade, id: "20-3-1", isBuy: false, collateral: 45n, shares: 50n };
+  const sellEntry = {
+    ...auditEntry,
+    recordedDecision: { action: "sell", amount: "50", minSharesOut: "40" },
+    traceContent: { ...auditEntry.traceContent, inputs: { order: { outcome: "yes", sharesIn: "50", minCollateralOut: "40" } } },
+  } as AuditEntry;
+  const call: AuditTransactionCall = {
+    kind: "TransactionCall", txHash: "tx-1", callIndex: 0, functionName: "agent_sell_v2",
+    agent: "GABC", marketIds: ["7"], action: "sell", side: "yes", amount: 50n,
+  };
+  const result = reconcileDecodedEvents([sellTrace, sellTrade], [sellEntry], [call]);
+  assert.equal(result.results[0]?.status, "ok");
+  assert.deepEqual(result.unattributedEventIds, []);
+});
+
+test("attributes redemptions from treasury transaction-envelope arguments", () => {
+  const redeemTrace: OracleDeskEvent = { ...trace, action: "redeem" };
+  const closed: OracleDeskEvent = { ...meta, contract: "treasury", contractId: "T", id: "20-4-0", kind: "PositionClosed", marketId: 7n, amount: 25n };
+  const redeemEntry = { ...auditEntry, recordedDecision: { action: "redeem", amount: "", minSharesOut: "" }, traceContent: { ...auditEntry.traceContent, inputs: {} } } as AuditEntry;
+  const call: AuditTransactionCall = {
+    kind: "TransactionCall", txHash: "tx-1", callIndex: 1, functionName: "redeem",
+    agent: "GABC", marketIds: ["7"], action: "redeem",
+  };
+  const result = reconcileDecodedEvents([redeemTrace, closed], [redeemEntry], [call]);
+  assert.equal(result.results[0]?.status, "ok");
+  assert.deepEqual(result.unattributedEventIds, []);
 });

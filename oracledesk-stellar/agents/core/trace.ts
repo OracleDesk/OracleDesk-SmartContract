@@ -241,6 +241,8 @@ export type TraceActionV2 =
   | "buy"
   | "sell"
   | "create_market"
+  | "propose_market"
+  | `other:${string}`
   | "inventory_rebalance"
   | "risk_reject"
   | "skip"

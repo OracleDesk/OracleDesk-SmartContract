@@ -18,14 +18,14 @@
 
 import "dotenv/config";
 import { createHash } from "node:crypto";
-import { Keypair } from "@stellar/stellar-sdk";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";
 import { canonicalize } from "../core/trace.js";
 import { verifyTraceAttestation } from "../core/signing.js";
-import { reconcileDecodedEvents } from "../core/audit-events.js";
+import { reconcileDecodedEvents, type AuditTransactionCall } from "../core/audit-events.js";
+import { EventDecoder, type OracleDeskEvent } from "../core/events/decode.js";
 import type { OracleDeskEvent } from "../core/events/decode.js";
 import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
 import { checkCidAgainstTraceHash, gatewayUrl, parseTraceLocator, verifyChain, type ChainVerdict } from "../core/trace-verification.js";
@@ -80,9 +80,8 @@ export interface AuditReport {
   market?: string;
   entries: AuditEntry[];
   reconciliation?: ReturnType<typeof reconcileDecodedEvents>;
+  eventSourceGap?: string;
   exitCode: 0 | 2 | 3 | 4;
-  signer?: string;
-  signature?: string;
   summary: {
     totalTraces: number;
     matchedCount: number;
@@ -90,6 +89,7 @@ export interface AuditReport {
     mismatchCount: number;
     unverifiableCount: number;
   };
+  signer?: string;
   signature?: string;
 }
 
@@ -406,24 +406,180 @@ async function auditTrace(
 }
 
 
-function parseEventLog(path: string): OracleDeskEvent[] {
-  const lines = readFileSync(path, "utf8").split(/\\r?\\n/).filter((line) => line.trim().length > 0);
-  return lines.map((line, index) => {
+
+interface RpcEventRange {
+  events: OracleDeskEvent[];
+  transactionCalls: AuditTransactionCall[];
+  retentionGap?: string;
+}
+interface ParsedEventLog { events: OracleDeskEvent[]; transactionCalls: AuditTransactionCall[]; }
+
+function nativeAddress(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (value instanceof Address) return value.toString();
+  return undefined;
+}
+function nativeSide(value: unknown): string | undefined {
+  if (typeof value === "string") return value.toLowerCase();
+  if (value && typeof value === "object") return Object.keys(value)[0]?.toLowerCase();
+  return undefined;
+}
+function decodeTreasuryCalls(envelopeXdr: string, txHash: string, treasuryId: string): AuditTransactionCall[] {
+  const envelope = xdr.TransactionEnvelope.fromXDR(envelopeXdr, "base64");
+  const tx = (() => {
+    try { return envelope.v1().tx(); }
+    catch { try { return envelope.feeBump().tx().innerTx().v1().tx(); } catch { return undefined; } }
+  })();
+  if (!tx) return [];
+  const calls: AuditTransactionCall[] = [];
+  for (const [callIndex, operation] of tx.operations().entries()) {
+    let invokeHost;
+    try { invokeHost = operation.body().invokeHostFunctionOp(); } catch { continue; }
+    if (!invokeHost) continue;
+    let invoke;
+    try { invoke = invokeHost.hostFunction().invokeContract(); } catch { continue; }
+    if (!invoke) continue;
+    const invokedContract = Buffer.from(invoke.contractAddress().contractId());
+    if (!invokedContract.equals(StrKey.decodeContract(treasuryId))) continue;
+    const functionName = invoke.functionName().toString();
+    const args = invoke.args().map((value) => scValToNative(value));
+    const agent = nativeAddress(args[0]);
+    if (!agent) continue;
+    const marketIds: string[] = [];
+    let action: AuditTransactionCall["action"] | undefined;
+    let side: string | undefined;
+    let amount: bigint | undefined;
+    if (["agent_buy", "agent_buy_v2", "agent_sell", "agent_sell_v2"].includes(functionName)) {
+      if (args[1] === undefined) continue;
+      marketIds.push(BigInt(String(args[1])).toString());
+      action = functionName.includes("buy") ? "buy" : "sell";
+      side = nativeSide(args[2]);
+      const amountIndex = action === "buy" ? 3 : 4;
+      if (args[amountIndex] !== undefined) amount = BigInt(String(args[amountIndex]));
+    } else if (functionName === "redeem") {
+      if (args[1] === undefined) continue;
+      marketIds.push(BigInt(String(args[1])).toString()); action = "redeem";
+    } else if (functionName === "redeem_many" || functionName === "claim_pool_remainders") {
+      if (!Array.isArray(args[1])) continue;
+      marketIds.push(...args[1].map((id) => BigInt(String(id)).toString()));
+      action = functionName === "redeem_many" ? "redeem" : "claim_remainder";
+    } else if (functionName === "legacy_redeem") {
+      if (args[2] === undefined) continue;
+      marketIds.push(BigInt(String(args[2])).toString()); action = "redeem";
+    } else if (functionName === "claim_pool_remainder") {
+      if (args[1] === undefined) continue;
+      marketIds.push(BigInt(String(args[1])).toString()); action = "claim_remainder";
+    }
+    if (action && marketIds.length) calls.push({
+      kind: "TransactionCall", txHash, callIndex, functionName, agent, marketIds, action,
+      ...(side ? { side } : {}), ...(amount === undefined ? {} : { amount }),
+    });
+  }
+  return calls;
+}
+
+async function fetchRpcEvents(startLedger: number, endLedger: number): Promise<RpcEventRange> {
+  if (!Number.isSafeInteger(startLedger) || !Number.isSafeInteger(endLedger) || startLedger < 1 || endLedger <= startLedger) {
+    throw new RangeError("event range requires positive startLedger and endLedger greater than startLedger");
+  }
+  const { deployments, rpcUrl } = registryConnection();
+  const contractIds = [
+    deployments.contracts.market_core,
+    deployments.contracts.resolver,
+    deployments.contracts.treasury,
+    deployments.contracts.reasoning_registry,
+  ];
+  const decoder = await EventDecoder.fromBindings({
+    market_core: contractIds[0]!,
+    resolver: contractIds[1]!,
+    treasury: contractIds[2]!,
+    reasoning_registry: contractIds[3]!,
+  });
+  const server = new rpc.Server(rpcUrl);
+  let response;
+  try {
+    response = await server.getEvents({
+      startLedger,
+      endLedger,
+      filters: [{ type: "contract", contractIds }],
+      limit: 10_000,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/oldest|retention|history|ledger range/i.test(message)) {
+      return { events: [], transactionCalls: [], retentionGap: `RPC retention gap for requested range [${startLedger}, ${endLedger}): ${message}` };
+    }
+    throw new Error(`RPC could not serve event range [${startLedger}, ${endLedger}): ${message}`);
+  }
+  const gaps: string[] = [];
+  if (startLedger < response.oldestLedger) gaps.push(`requested start ${startLedger} predates retained ledger ${response.oldestLedger}`);
+  if (endLedger - 1 > response.latestLedger) gaps.push(`requested end ${endLedger - 1} exceeds latest ledger ${response.latestLedger}`);
+  if (response.events.length >= 10_000) gaps.push("RPC event page reached 10,000 events; narrow the requested ledger range");
+  const events = response.events.flatMap((raw) => {
+    const decoded = decoder.decode(raw);
+    return decoded ? [decoded] : [];
+  });
+  const transactionCalls: AuditTransactionCall[] = [];
+  const txHashes = [...new Set(events.map((event) => event.txHash))];
+  for (const txHash of txHashes) {
+    try {
+      const transaction = await server.getTransaction(txHash);
+      if (transaction.status !== "SUCCESS" || !transaction.envelopeXdr) {
+        gaps.push(`transaction envelope unavailable for ${txHash} (status ${transaction.status})`);
+        continue;
+      }
+      transactionCalls.push(...decodeTreasuryCalls(transaction.envelopeXdr, txHash, deployments.contracts.treasury));
+    } catch (err) {
+      gaps.push(`transaction envelope unavailable for ${txHash}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { events, transactionCalls, ...(gaps.length ? { retentionGap: gaps.join("; ") } : {}) };
+}
+
+function serializeEvent(event: OracleDeskEvent | AuditTransactionCall): string {
+  return JSON.stringify(event, (_key, value) => typeof value === "bigint" ? value.toString() : value);
+}
+
+function parseEventLog(path: string): ParsedEventLog {
+  const lines = readFileSync(path, "utf8").split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const events: OracleDeskEvent[] = [];
+  const transactionCalls: AuditTransactionCall[] = [];
+  lines.forEach((line, index) => {
     let value: unknown;
     try { value = JSON.parse(line); } catch { throw new Error(`invalid event JSON on line ${index + 1}`); }
     if (!value || typeof value !== "object" || typeof (value as { kind?: unknown }).kind !== "string") {
-      throw new Error(`event log line ${index + 1} is not a decoded OracleDesk event`);
+      throw new Error(`event log line ${index + 1} is not a decoded event`);
     }
-    const event = value as Record<string, unknown>;
-    for (const key of ["marketId", "traceId", "amount", "marketTotal", "dailyTotal", "collateral", "shares", "fee", "reserveYes", "reserveNo", "redeemed", "lpClaimed", "cost", "proceeds", "pnl"]) {
-      if (typeof event[key] === "string" && /^-?\\d+$/.test(event[key] as string)) event[key] = BigInt(event[key] as string);
+    const record = value as Record<string, unknown>;
+    if (record.kind === "TransactionCall") {
+      if (typeof record.txHash !== "string" || typeof record.agent !== "string" || !Array.isArray(record.marketIds)) {
+        throw new Error(`event log line ${index + 1} has an invalid transaction-call record`);
+      }
+      if (typeof record.amount === "string" && /^-?\d+$/.test(record.amount)) record.amount = BigInt(record.amount);
+      transactionCalls.push(record as unknown as AuditTransactionCall);
+      return;
     }
-    return event as unknown as OracleDeskEvent;
+    for (const key of ["marketId", "traceId", "amount", "marketTotal", "dailyTotal", "netMarket", "netTotal", "redeemed", "lpClaimed", "timestamp", "priceTimestamp", "proposedAt", "finalizedAt"]) {
+      if (typeof record[key] === "string" && /^-?\d+$/.test(record[key] as string)) record[key] = BigInt(record[key] as string);
+    }
+    events.push(record as unknown as OracleDeskEvent);
   });
+  return { events, transactionCalls };
 }
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args[0] === "export-events") {
+    const start = Number(args[1]);
+    const end = Number(args[2]);
+    if (!args[1] || !args[2]) throw new Error("export-events requires <startLedger> <endLedger> [output.jsonl]");
+    const output = args[3] ?? `events-${start}-${end}.jsonl`;
+    const fetched = await fetchRpcEvents(start, end);
+    writeFileSync(output, [...fetched.events.map(serializeEvent), ...fetched.transactionCalls.map(serializeEvent)].join("\n") + (fetched.events.length || fetched.transactionCalls.length ? "\n" : ""));
+    console.log(`Exported ${fetched.events.length} decoded events and ${fetched.transactionCalls.length} transaction calls to ${output}`);
+    if (fetched.retentionGap) { console.error(`INCOMPLETE: ${fetched.retentionGap}`); process.exitCode = 4; }
+    return;
+  }
   if (args[0] === "verify-report") {
     const path = args[1];
     if (!path) throw new Error("verify-report requires a report JSON path");
@@ -437,7 +593,7 @@ async function main(): Promise<void> {
     return;
   }
   if (args.length < 2) {
-    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent> | verify-report <file>) [--events file:<decoded-jsonl>]");
+    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent> | export-events <start> <end> [file] | verify-report <file>) [--events file:<jsonl>|rpc:<start>:<end>]");
     process.exit(1);
   }
 
@@ -448,8 +604,18 @@ async function main(): Promise<void> {
 
   const eventsIndex = args.indexOf("--events");
   const eventSource = eventsIndex >= 0 ? args[eventsIndex + 1] : undefined;
-  if (eventSource !== undefined && !eventSource.startsWith("file:")) {
-    throw new Error("RPC event retrieval is not wired in this CLI build; use --events file:<decoded-jsonl>");
+  let eventSourceGap: string | undefined;
+  let decodedEvents: OracleDeskEvent[] | undefined;
+  let transactionCalls: AuditTransactionCall[] = [];
+  if (eventSource?.startsWith("file:")) { const parsed = parseEventLog(eventSource.slice(5)); decodedEvents = parsed.events; transactionCalls = parsed.transactionCalls; }
+  else if (eventSource?.startsWith("rpc:")) {
+    const [startText, endText] = eventSource.slice(4).split(":");
+    const fetched = await fetchRpcEvents(Number(startText), Number(endText));
+    decodedEvents = fetched.events;
+    transactionCalls = fetched.transactionCalls;
+    eventSourceGap = fetched.retentionGap;
+  } else if (eventSource !== undefined) {
+    throw new Error("events source must be file:<decoded-jsonl> or rpc:<startLedger>:<endLedger>");
   }
   const repository = await loadTraceRepository();
   const entries: AuditEntry[] = [];
@@ -467,9 +633,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const eventReconciliation = eventSource?.startsWith("file:")
-    ? reconcileDecodedEvents(parseEventLog(eventSource.slice(5)), entries)
-    : undefined;
+  const eventReconciliation = decodedEvents ? reconcileDecodedEvents(decodedEvents, entries, transactionCalls) : undefined;
   if (eventReconciliation) {
     for (const result of eventReconciliation.results) {
       if (!result.traceId) continue;
@@ -486,7 +650,7 @@ async function main(): Promise<void> {
     /hash mismatch|CID multihash does not match|unsupported or invalid trace schema/i.test(entry.deviationReason ?? ""),
   );
   const reconciliationFailure = Boolean(eventReconciliation?.results.some((result) => result.status !== "ok"));
-  const incomplete = !eventReconciliation ||
+  const incomplete = !eventReconciliation || Boolean(eventSourceGap) ||
     eventReconciliation.unattributedEventIds.length > 0 ||
     entries.some((entry) => entry.verdict === "unverifiable");
   const exitCode: 0 | 2 | 3 | 4 = integrityFailure ? 2 : reconciliationFailure ? 3 : incomplete ? 4 : 0;
@@ -495,6 +659,7 @@ async function main(): Promise<void> {
     traces: entries.map((entry) => ({ traceId: entry.traceId, hash: entry.traceContent.hash, verdict: entry.verdict })),
     reconciliation: eventReconciliation?.results,
     unattributedEventIds: eventReconciliation?.unattributedEventIds,
+    eventSourceGap,
   });
   const report: AuditReport = {
     version: 1,
@@ -504,6 +669,7 @@ async function main(): Promise<void> {
     market: command === "market" ? target : undefined,
     entries,
     ...(eventReconciliation ? { reconciliation: eventReconciliation } : {}),
+    ...(eventSourceGap ? { eventSourceGap } : {}),
     exitCode,
     summary: {
       totalTraces: entries.length,
@@ -517,11 +683,9 @@ async function main(): Promise<void> {
   const signingSecret = process.env.AUDIT_REPORT_SIGNING_SECRET;
   if (signingSecret) {
     const keypair = Keypair.fromSecret(signingSecret);
-    const unsigned = canonicalize(report);
     report.signer = keypair.publicKey();
-    report.signature = keypair.sign(Buffer.from(unsigned, "utf8")).toString("base64");
+    report.signature = keypair.sign(Buffer.from(canonicalize(report), "utf8")).toString("base64");
   }
-
   const outputPath = `audit-report-${report.reportId}.json`;
   writeFileSync(outputPath, JSON.stringify(report, null, 2));
 

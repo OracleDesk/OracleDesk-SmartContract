@@ -10,6 +10,7 @@ export interface InventoryCandidate {
   marketId: bigint;
   closeTime: bigint;
   ledgerSequence: number;
+  ledgerSequence: number;
   pool: InventoryInput["pool"];
   position: InventoryInput["position"];
   lpOwned: boolean;
@@ -23,6 +24,7 @@ export interface InventoryDeps {
   traceChain?: TraceChainConfig;
   candidates: () => Promise<InventoryCandidate[]>;
   treasury: string;
+  contracts: { marketCore: string; treasury: string };
   contracts: { marketCore: string; treasury: string };
   caps: () => Promise<{ maxTrade: bigint; maxMarket: bigint; maxDaily: bigint; dailyUsed: bigint; dailyHeadroom?: bigint; availableCapital?: bigint; marketExposure?: (id: bigint) => Promise<bigint> }>;
   policy: PricePolicyView;

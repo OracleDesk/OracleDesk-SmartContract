@@ -54,11 +54,11 @@ export interface TraceChainConfig {
 
 export type ChainAdapter = Pick<
   StellarAdapter,
-  "agent" | "mode" | "registryId" | "networkPassphrase" | "publishChainedTraceSigned" | "agentChainHead"
+  "agent" | "mode" | "registryId" | "networkPassphrase" | "publishChainedTraceSigned" | "publishChainedTraceSignedWithManifest" | "agentChainHead"
 >;
 
 /** Registry validation errors: the trace can never land as recorded (#349, #322). */
-const REJECTED_ERRORS = { ...TERMINAL_TRACE_ERRORS, 3007: "EmptyCid", 3025: "InvalidKey", 3030: "CidTooLong" } as const;
+const REJECTED_ERRORS = { ...TERMINAL_TRACE_ERRORS, 3007: "EmptyCid", 3025: "InvalidKey", 3030: "CidTooLong", 3068: "ManifestRequired", 3069: "ManifestChanged", 3070: "ManifestVersionOverflow" } as const;
 const CHAIN_HEAD_MISMATCH = { 3008: "ChainHeadMismatch" } as const;
 
 export class TraceChainConfigError extends Error {
@@ -140,6 +140,7 @@ async function publishOne(
   t: PendingTrace,
   publish?: PublishOptions,
   sched?: { priority?: Priority; deadlineMs?: number },
+  manifestVersion?: number,
 ): Promise<Outcome> {
   const agent = adapter.agent;
   return ctx.submit(async () => {
@@ -164,7 +165,7 @@ async function publishOne(
           traceHash,
         });
         const signature = await signer.signAttestation(msg);
-        const res = await adapter.publishChainedTraceSigned({
+        const publishArgs = {
           agent,
           market_id: t.marketId,
           action: t.action,
@@ -174,7 +175,10 @@ async function publishOne(
           prev_trace_hash: Buffer.from(st.headHash, "hex"),
           signing_key: Buffer.from(signer.publicKey),
           signature: Buffer.from(signature),
-        });
+        };
+        const res = manifestVersion === undefined
+          ? await adapter.publishChainedTraceSigned(publishArgs)
+          : await adapter.publishChainedTraceSignedWithManifest({ ...publishArgs, expected_manifest: manifestVersion });
         const traceId = res.dryRun ? undefined : BigInt(res.value);
         ctx.state.set<ChainState>(TRACE_CHAIN, agent, {
           seq: expectedSeq,
@@ -233,20 +237,30 @@ async function publishOne(
  */
 export async function publishChain(
   ctx: TaskContext,
-  adapter: Pick<StellarAdapter, "agent" | "mode" | "publishTrace"> & Partial<ChainAdapter & Pick<StellarAdapter, "publishDecisionTrace">>,
+  adapter: Pick<StellarAdapter, "agent" | "mode" | "publishTrace"> & Partial<ChainAdapter & Pick<StellarAdapter, "publishDecisionTrace" | "publishTraceWithManifest">>,
   chain?: TraceChainConfig,
   opts: { only?: string; priority?: Priority; deadlineMs?: number } = {},
 ): Promise<void> {
   if (!chain || chain.mode === "legacy") {
+    if (chain?.manifest && !adapter.publishTraceWithManifest) throw new TraceChainConfigError("manifest-bound legacy publish needs publishTraceWithManifest");
+    const publisher = chain?.manifest
+      ? {
+          agent: adapter.agent,
+          mode: adapter.mode,
+          publishTrace: (args: Parameters<StellarAdapter["publishTrace"]>[0]) =>
+            adapter.publishTraceWithManifest!({ ...args, expected_manifest: chain.manifest!.version }),
+        }
+      : adapter;
     // #482: the legacy publisher isolates failures per trace and returns a
     // report instead of throwing; log the summary and let the tick continue.
-    const report = await publishPendingTraces(adapter, ctx, { ...chain?.publish, only: opts.only, priority: opts.priority, deadlineMs: opts.deadlineMs });
+    const report = await publishPendingTraces(publisher, ctx, { ...chain?.publish, only: opts.only, priority: opts.priority, deadlineMs: opts.deadlineMs });
     if (report.failed.length + report.dead.length > 0) {
       ctx.log.warn("TRACE_PUBLISH_REPORT", { failed: report.failed, dead: report.dead, deferred: report.deferred });
     }
     return;
   }
   if (!chain.signer) throw new TraceChainConfigError("chained trace mode without a trace signer");
+  if (chain.manifest && !adapter.publishChainedTraceSignedWithManifest) throw new TraceChainConfigError("manifest-bound chained publish needs publishChainedTraceSignedWithManifest");
   if (!adapter.publishChainedTraceSigned || !adapter.agentChainHead || !adapter.registryId || !adapter.networkPassphrase) {
     throw new TraceChainConfigError("chained trace mode needs an adapter with publishChainedTraceSigned and agentChainHead");
   }
@@ -259,7 +273,7 @@ export async function publishChain(
     if (budget <= 0 || ctx.signal.aborted) return;
     if ((t.nextAttemptAt ?? 0) > ctx.now()) return; // keep enqueue order: wait for the backoff
     budget -= 1;
-    const outcome = await publishOne(ctx, chained, chain.signer, key, t, chain.publish, opts);
+    const outcome = await publishOne(ctx, chained, chain.signer, key, t, chain.publish, opts, chain.manifest?.version);
     if (outcome === "deferred" || outcome === "dry-run") return;
   }
 }

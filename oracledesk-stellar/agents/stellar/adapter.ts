@@ -209,6 +209,8 @@ type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   market_trace_count: DynamicContractMethod;
   market_trace_at: DynamicContractMethod;
   commit_manifest: (args: { agent: string; hash: Buffer; uri: string }, options?: MethodOptions) => Promise<AssembledCall<number>>;
+  publish_trace_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
+  publish_chained_trace_signed_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; signing_key: Buffer; signature: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
 };
 
 /**
@@ -1831,6 +1833,32 @@ export class StellarAdapter {
       call,
       // The bindings return AssembledTransaction<Result<T>>; run() unwraps it (same as every wrapper here).
       (client, options) => client.publish_chained_trace(call as Parameters<TypedReasoningRegistryClient["publish_chained_trace"]>[0], options) as never,
+    );
+  }
+
+
+  async publishTraceWithManifest(args: {
+    agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer;
+    ipfs_cid: string; expected_manifest: number;
+  }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_trace_with_manifest", call,
+      (client, options) => client.publish_trace_with_manifest(call, options) as never,
+    );
+  }
+
+  async publishChainedTraceSignedWithManifest(args: {
+    agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer;
+    ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; signing_key: Buffer;
+    signature: Buffer; expected_manifest: number;
+  }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_chained_trace_signed_with_manifest", call,
+      (client, options) => client.publish_chained_trace_signed_with_manifest(call, options) as never,
     );
   }
 

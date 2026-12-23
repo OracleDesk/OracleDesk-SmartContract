@@ -2,6 +2,18 @@ import type { OracleDeskEvent } from "./events/decode.js";
 import type { AuditEntry } from "../bin/audit.js";
 import { reconcileAuditEvents, type AuditDecision, type AuditAction, type ReconciliationResult } from "./audit-reconciliation.js";
 
+export interface AuditTransactionCall {
+  kind: "TransactionCall";
+  txHash: string;
+  callIndex: number;
+  functionName: string;
+  agent: string;
+  marketIds: string[];
+  action: "buy" | "sell" | "redeem" | "claim_remainder";
+  side?: string;
+  amount?: bigint;
+}
+
 export interface AuditEventReconciliation {
   results: ReconciliationResult[];
   unattributedEventIds: string[];
@@ -31,6 +43,7 @@ const lowerSide = (value: string | undefined): string | undefined =>
 export function reconcileDecodedEvents(
   events: readonly OracleDeskEvent[],
   traces: readonly AuditEntry[],
+  transactionCalls: readonly AuditTransactionCall[] = [],
 ): AuditEventReconciliation {
   const entriesByTrace = new Map(traces.map((entry) => [entry.traceId, entry]));
   const decisions: AuditDecision[] = [];
@@ -39,6 +52,7 @@ export function reconcileDecodedEvents(
   const trades = events.filter((event) => event.kind === "Trade");
   const authorized = events.filter((event) => event.kind === "TradeAuthorized");
   const usedTradeIds = new Set<string>();
+  const usedPositionClosedIds = new Set<string>();
 
   for (const event of events) {
     if (event.kind !== "TracePublished") continue;
@@ -57,8 +71,43 @@ export function reconcileDecodedEvents(
     });
   }
 
+
+  for (const call of transactionCalls) {
+    for (const marketId of call.marketIds) {
+      const market = BigInt(marketId);
+      const matchingTrade = call.action === "buy" || call.action === "sell"
+        ? trades.find((event) => event.kind === "Trade" && event.txHash === call.txHash && event.marketId === market && !usedTradeIds.has(event.id))
+        : undefined;
+      const matchingClose = call.action === "redeem" || call.action === "claim_remainder"
+        ? events.find((event) => event.kind === "PositionClosed" && event.txHash === call.txHash && event.marketId === market && !usedPositionClosedIds.has(event.id))
+        : undefined;
+      const matched = matchingTrade ?? matchingClose;
+      if (!matched) continue;
+      if (matchingTrade) usedTradeIds.add(matchingTrade.id);
+      if (matchingClose) usedPositionClosedIds.add(matchingClose.id);
+      actions.push({
+        actionId: `${call.txHash}:${call.callIndex}:${marketId}`,
+        agent: call.agent,
+        marketId,
+        action: call.action,
+        ledger: matched.ledger,
+        eventIndex: eventIndex(matched.id),
+        ...(call.side ? { side: call.side } : matchingTrade?.kind === "Trade" ? { side: matchingTrade.outcome.toLowerCase() } : {}),
+        ...(call.amount === undefined ? (matchingTrade?.kind === "Trade" ? { amount: matchingTrade.isBuy ? matchingTrade.collateral : matchingTrade.shares } : matchingClose?.kind === "PositionClosed" ? { amount: matchingClose.amount } : {}) : { amount: call.amount }),
+        ...(matchingTrade?.kind === "Trade" ? { output: matchingTrade.isBuy ? matchingTrade.shares : matchingTrade.collateral } : {}),
+      });
+    }
+  }
+
   for (const auth of authorized) {
     if (auth.kind !== "TradeAuthorized") continue;
+    const envelopeAttributed = transactionCalls.some((call) => call.txHash === auth.txHash && call.marketIds.includes(auth.marketId.toString()) && (call.action === "buy" || call.action === "sell"));
+    if (envelopeAttributed) {
+      if (!trades.some((candidate) => candidate.kind === "Trade" && candidate.txHash === auth.txHash && candidate.marketId === auth.marketId)) {
+        unattributedEventIds.push(auth.id);
+      }
+      continue;
+    }
     const trade = trades.find((candidate) =>
       candidate.kind === "Trade" && !usedTradeIds.has(candidate.id) && candidate.txHash === auth.txHash && candidate.marketId === auth.marketId,
     );
@@ -80,6 +129,9 @@ export function reconcileDecodedEvents(
 
   for (const trade of trades) {
     if (trade.kind === "Trade" && !usedTradeIds.has(trade.id)) unattributedEventIds.push(trade.id);
+  }
+  for (const event of events) {
+    if (event.kind === "PositionClosed" && !usedPositionClosedIds.has(event.id)) unattributedEventIds.push(event.id);
   }
   return { results: reconcileAuditEvents(decisions, actions), unattributedEventIds: unattributedEventIds.sort() };
 }

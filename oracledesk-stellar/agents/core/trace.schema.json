@@ -45,16 +45,20 @@
     },
     "action": {
       "type": "string",
-      "enum": [
-        "buy",
-        "sell",
-        "create_market",
-        "inventory_rebalance",
+      "oneOf": [
+        { "enum": [
+          "buy",
+          "sell",
+          "create_market",
+          "propose_market",
+          "inventory_rebalance",
         "risk_reject",
         "skip",
         "redeem",
         "claim_remainder",
-        "resolve"
+          "resolve"
+        ] },
+        { "pattern": "^other:[a-z0-9_]+$" }
       ],
       "description": "The action the agent took or decided on."
     },
