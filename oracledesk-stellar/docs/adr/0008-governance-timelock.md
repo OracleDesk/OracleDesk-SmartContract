@@ -43,46 +43,56 @@ Roles are addresses, so each can independently be a multisig account
 
 ### Scheduling and execution
 
-`schedule(target, fn_name, args)` records
-`Operation { proposer, target, fn_name, args, eta = now + delay,
-expires = eta + EXECUTION_GRACE }` and emits `OperationScheduled`. The delay
-is the larger of the global floor and any `(target, fn_name)` override.
+Operations are content-addressed. A single call id is
+`sha256(OP_DOMAIN || network_id || timelock_address || Call_XDR ||
+predecessor_XDR || salt)`; batch ids use the separate `BATCH_DOMAIN` and the
+ordered calls XDR. `hash_operation` and `hash_batch` expose deployment-bound
+ids, while the `*_portable` views omit network and contract identity for
+cross-network review only. A portable id must never be submitted for execution.
 
-`execute(id)` runs a due operation and emits `OperationExecuted`. The record
-is removed **before** the call: a revert rolls storage back (the operation
-stays pending), while success cannot be replayed. After `expires`
-(`EXECUTION_GRACE` = 7 days past `eta`) the operation is dropped as
-`OperationExpired`.
+`schedule_op(call, predecessor, salt)` and
+`schedule_batch(calls, predecessor, salt)` require proposer auth. A batch is
+bounded to `MAX_BATCH_CALLS` (8), each encoded call is capped at 4 KiB, and
+its delay is the **maximum** effective delay of its calls. The persistent
+`OpById(id)` record stores the ordered calls, predecessor, eta and expiry.
+Each call emits an `OperationScheduled` event containing its id, index,
+target, function, args, predecessor and eta. Reusing an id is rejected.
 
-`cancel(id)` removes an operation, canceller only, and emits
-`OperationCancelled`. `emergency(target, fn_name, args)` skips the delay for
-`set_paused(true)` and `cancel_proposal` only — the calls that *reduce* risk —
-and emits `EmergencyExecuted`.
+`execute_op(id)` returns `Vec<Val>`, so target calls may return unit, integers
+or structs. It requires a pending operation, an elapsed eta, an unexpired
+window, and a predecessor in the `Done` state. The operation is marked
+`Done(now)` before invoking calls. Each result is emitted in
+`CallExecuted`. A failed call reverts the entire invocation, including the
+Done mark and every earlier call in a batch, so batches are atomic.
+
+`cancel_op(id)` marks the operation `Cancelled(now)` rather than deleting
+its identity. Done and Cancelled tombstones prevent a cancelled or completed
+id from being scheduled again and allow predecessor checks after execution.
+`expire_op(id)` is permissionless and succeeds only after the execution grace
+period; it marks the operation Cancelled and emits `OperationExpired`. An
+expired operation cannot execute. Tombstones are retained with a bounded TTL.
+
+Self-calls are dispatched in-process for the supported timelock administration
+entrypoints; malformed argument lists return `InvalidArgs` rather than
+trapping. New self-governed methods must be added explicitly to that dispatch.
 
 Bounds: `MIN_DELAY = 1 day`, `MAX_DELAY = 30 days`,
-`EXECUTION_GRACE = 7 days`.
+`EXECUTION_GRACE = 7 days`. Batch limits and encoded argument bounds are
+contract constants; the budget-test suite must be run against the merge build
+before changing them.
 
 ### Wiring it in
 
 `scripts/deploy-testnet.sh --timelock` (or `USE_TIMELOCK=1`) deploys the
-timelock first and passes its address as `--admin` to `market-core`,
-`resolver`, `treasury` and `reasoning-registry` in their constructors, so they
-are timelock-governed from birth. Because turning on the delay makes the
-script's own admin setup calls (wiring handshake, agent registration, agent
-policies) timelocked, the flag is off by default; the script prints the
-`schedule`/`execute` pair an operator must run, and the full procedure is in
-this ADR. `scripts/wire-timelock.sh` moves an *existing* deployment to the
-timelock through the two-step admin transfer instead.
+timelock first and passes its address as `--admin` to the governed contracts.
+`scripts/wire-timelock.sh` uses deterministic per-contract salts, schedules
+content-addressed batches, stores `{id, eta}` under `.timelock_ops`, and
+reconciles pending operations on reruns. Treasury is skipped with an explicit
+message until it supports the required two-step admin proposal.
 
-Operators run admin actions through `scripts/governance/timelock-cli.ts` (see
-`docs/governance-cli.md`): `propose` encodes the call from the target contract's
-spec, simulates it as the timelock, checks the on-chain spec and auth tree, then
-`schedule`s it as the proposer; `status` tracks `eta`/`expires`; `execute` runs
-it after the delay (executor or anyone). The CLI writes reviewable proposal
-records under `governance/proposals/<network>/` and refuses non-unit returns,
-unsupported self-calls and spec drift. Multisig signer weights enforce the
-thresholds on each role's `require_auth`.
-
+Operators should use `scripts/governance/timelock-cli.ts` (see
+`docs/governance-cli.md`) to encode calls from contract specs, simulate them
+as the timelock and review the content-addressed proposal before scheduling.
 ## Consequences
 
 - No single key can reconfigure a live market instantly; every change is

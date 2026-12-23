@@ -31,15 +31,16 @@ persist_operation() {
   local name=$1 op_id=$2 tmp
   tmp=$(mktemp "${OUT}.XXXXXX")
   jq --arg name "$name" --arg id "$op_id" '
-    .timelock_operations = (.timelock_operations // {}) |
-    .timelock_operations[$name] = $id
+    .timelock_ops = (.timelock_ops // {}) |
+    .timelock_ops[$name] = $id
   ' "$OUT" > "$tmp"
   mv "$tmp" "$OUT"
 }
 
 hand_over() {
-  local name=$1 id=$2 current salt call op_id state output
+  local name=$1 id=$2 current salt calls op_id state output
   if [ -z "$id" ]; then log "$name: no address recorded, skipping"; return 0; fi
+  if [ "$name" = "treasury" ]; then log "treasury: skipped; this deployment does not expose propose_admin"; return 0; fi
   current=$(invoke "$id" admin)
   if [ "$current" = "$TIMELOCK" ]; then log "$name: already governed by the timelock"; return 0; fi
 
@@ -53,17 +54,17 @@ hand_over() {
     log "$name: timelock admin proposal already pending"
   fi
 
-  op_id=$(jq -r --arg name "$name" '.timelock_operations[$name] // empty' "$OUT")
+  op_id=$(jq -r --arg name "$name" '.timelock_ops[$name] // empty' "$OUT")
   if [ -z "$op_id" ]; then
     salt=$(printf '%s' "$NETWORK:$TIMELOCK:$name:$id:accept_admin:v1" | sha256sum | awk '{print $1}')
-    call=$(jq -cn --arg target "$id" '{target:$target,fn_name:"accept_admin",args:[]}')
+    calls=$(jq -cn --arg target "$id" '[{target:$target,fn_name:"accept_admin",args:[]}]')
 
     # Compute first, then schedule with exactly the same content-addressed id.
-    op_id=$(invoke "$TIMELOCK" hash_operation --call "$call" --predecessor null --salt "0x$salt" | tail -n 1 | tr -d '"')
+    op_id=$(invoke "$TIMELOCK" hash_batch --calls "$calls" --predecessor null --salt "0x$salt" | tail -n 1 | tr -d '"')
     op_id=${op_id#0x}
     state=$(invoke "$TIMELOCK" operation_state --id "0x$op_id" 2>/dev/null || true)
     if [ -z "$state" ] || [ "$state" = "null" ]; then
-      invoke "$TIMELOCK" schedule_op --call "$call" --predecessor null --salt "0x$salt" >/dev/null
+      invoke "$TIMELOCK" schedule_batch --calls "$calls" --predecessor null --salt "0x$salt" >/dev/null
     fi
     persist_operation "$name" "$op_id"
   fi
