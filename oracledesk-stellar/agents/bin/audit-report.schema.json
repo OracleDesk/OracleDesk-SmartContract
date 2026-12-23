@@ -152,6 +152,13 @@
               },
               "registryVerdict": {
                 "type": "string"
+              },
+              "chain": {
+                "enum": [
+                  "ok",
+                  "bad",
+                  "unavailable"
+                ]
               }
             }
           }

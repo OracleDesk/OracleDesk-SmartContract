@@ -44,6 +44,7 @@ export interface AuditTraceRepository {
   get(traceId: string): Promise<AuditTraceRecord | undefined>;
   listMarket?(marketId: string): Promise<string[]>;
   listAgent?(agent: string): Promise<string[]>;
+  verifyAgentChain?(agent: string): Promise<ChainAuditReport>;
 }
 export interface AuditEntry {
   traceId: string;
@@ -60,6 +61,7 @@ export interface AuditEntry {
     hash: "ok" | "mismatch" | "unavailable";
     cid: "ok" | "trace-hash-only" | "mismatch";
     signature: "ok" | "bad" | "unsigned";
+    chain?: "ok" | "bad" | "unavailable";
     registryVerdict?: string;
   };
   manifestVersion?: number;
@@ -114,6 +116,7 @@ export async function loadTraceRepository(): Promise<AuditTraceRepository> {
     networkPassphrase,
     deployments,
   });
+  const chainCache = new Map<string, Promise<ChainAuditReport>>();
   return {
     async get(traceId: string): Promise<AuditTraceRecord | undefined> {
       let id: bigint;
@@ -129,6 +132,11 @@ export async function loadTraceRepository(): Promise<AuditTraceRepository> {
         agent: metadata.agent, marketId: metadata.marketId, action: metadata.action,
         ...(signature ? { signature } : {}),
         ...(manifest ? { manifest: { version: manifest.version, hash: manifest.hash } } : {}) };
+    },
+    verifyAgentChain(agent: string): Promise<ChainAuditReport> {
+      let pending = chainCache.get(agent);
+      if (!pending) { pending = auditChain(adapter, agent); chainCache.set(agent, pending); }
+      return pending;
     },
     async listAgent(agent: string): Promise<string[]> {
       const count = await adapter.agentTraceCount(agent);
@@ -316,6 +324,17 @@ async function auditTrace(
           traceHash: Buffer.from(record.traceHash.replace(/^0x/, ""), "hex"),
         }) ? "ok" : "bad")
       : "unsigned";
+    const chainStatus = record.agent && repository.verifyAgentChain
+      ? ((await repository.verifyAgentChain(record.agent)).ok ? "ok" : "bad")
+      : "unavailable";
+    if (chainStatus === "bad") {
+      return { traceId, recordedDecision: { action: "", amount: "", minSharesOut: "" },
+        reDerivedDecision: { action: "", amount: "", minSharesOut: "" },
+        onChainEffect: { txHash: "", amount: "", shares: "" },
+        traceContent: { hash: record.traceHash, inputs: {}, strategyVersion: "", timestamp: 0 },
+        verdict: "mismatch", deviationReason: "agent trace chain verification failed", timestamp: Date.now(), validation,
+        integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, chain: "bad", registryVerdict: record.verdict?.tag } };
+    }
     if (signatureStatus === "bad") {
       return { traceId, recordedDecision: { action: "", amount: "", minSharesOut: "" },
         reDerivedDecision: { action: "", amount: "", minSharesOut: "" },
@@ -391,7 +410,7 @@ async function auditTrace(
         strategyVersion: "",
         timestamp: traceData.timestamp,
       },
-      integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, registryVerdict: record.verdict?.tag },
+      integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, chain: chainStatus, registryVerdict: record.verdict?.tag },
       manifestVersion: record.manifest?.version,
       verdict: "unverifiable",
       deviationReason: "trace integrity verified; on-chain event reconciliation is not available from the registry-only reader",
@@ -634,7 +653,7 @@ async function main(): Promise<void> {
     }
   }
   const integrityFailure = entries.some((entry) =>
-    /hash mismatch|CID multihash does not match|unsupported or invalid trace schema|signature is invalid/i.test(entry.deviationReason ?? ""),
+    /hash mismatch|CID multihash does not match|unsupported or invalid trace schema|signature is invalid|chain verification failed/i.test(entry.deviationReason ?? ""),
   );
   const reconciliationFailure = Boolean(eventReconciliation?.results.some((result) => result.status !== "ok"));
   const incomplete = !eventReconciliation || Boolean(eventSourceGap) ||
