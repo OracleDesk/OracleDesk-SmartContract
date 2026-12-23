@@ -381,7 +381,13 @@ async function auditTrace(
       typeof traceData.timestamp === "number" &&
       traceData.inputs !== null &&
       typeof traceData.inputs === "object" &&
-      (schemaVersion !== "v3" || (traceData.manifest !== null && typeof traceData.manifest === "object" && Number.isSafeInteger(traceData.manifest.version) && traceData.manifest.version >= 1 && typeof traceData.manifest.hash === "string" && /^[0-9a-f]{64}$/i.test(traceData.manifest.hash)));
+      (schemaVersion !== "v3" || (
+        traceData.manifest !== null && typeof traceData.manifest === "object" &&
+        Number.isSafeInteger(traceData.manifest.version) && traceData.manifest.version >= 1 &&
+        typeof traceData.manifest.hash === "string" && /^[0-9a-f]{64}$/i.test(traceData.manifest.hash) &&
+        record.manifest !== undefined && record.manifest.version === traceData.manifest.version &&
+        record.manifest.hash.toLowerCase().replace(/^0x/, "") === traceData.manifest.hash.toLowerCase().replace(/^0x/, "")
+      ));
     if (!validEnvelope) {
       return {
         traceId,
