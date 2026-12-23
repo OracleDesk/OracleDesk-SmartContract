@@ -114,9 +114,25 @@ test("registry and treasury events decode through their own specs", async () => 
     ledger: 8,
     values: { market_id: 4n, agent: TRADER, amount: 10n, market_total: 10n, daily_total: 10n },
   });
-  assert.equal(authorized?.kind, "Unknown");
-  assert.equal(authorized?.kind === "Unknown" && authorized.name, "TradeAuthorized");
-  assert.equal(authorized?.kind === "Unknown" && (authorized.data as { amount: bigint }).amount, 10n);
+  assert.equal(authorized?.kind, "TradeAuthorized");
+  assert.deepEqual(
+    authorized?.kind === "TradeAuthorized" && [authorized.agent, authorized.amount, authorized.marketTotal, authorized.dailyTotal],
+    [TRADER, 10n, 10n, 10n],
+  );
+  const closed = await decodeOne({
+    contract: "treasury",
+    name: "PositionClosed",
+    ledger: 9,
+    values: { market_id: 4n, amount: 12n },
+  });
+  assert.deepEqual(closed?.kind === "PositionClosed" && [closed.marketId, closed.amount], [4n, 12n]);
+  const pnl = await decodeOne({
+    contract: "treasury",
+    name: "PnlRealized",
+    ledger: 10,
+    values: { market_id: 4n, cost: 30n, proceeds: 42n, pnl: 12n },
+  });
+  assert.deepEqual(pnl?.kind === "PnlRealized" && [pnl.cost, pnl.proceeds, pnl.pnl], [30n, 42n, 12n]);
 });
 
 test("an event the spec cannot decode is Unknown, and a foreign contract is ignored", async () => {
