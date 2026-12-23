@@ -198,6 +198,8 @@ function normalizeManifestRead(raw: unknown): { version: number; hash: string; u
 
 type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   publish_decision_trace: DynamicContractMethod;
+  publish_decision_trace_with_manifest: DynamicContractMethod;
+  publish_chained_decision_trace_with_manifest: DynamicContractMethod;
   // Runtime additions not yet present in the committed generated bindings.
   report_unavailable: DynamicContractMethod;
   clear_unavailable: DynamicContractMethod;
@@ -206,8 +208,11 @@ type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   get_trace: DynamicContractMethod;
   trace_count: DynamicContractMethod;
   trace_verdict: DynamicContractMethod;
+  trace_manifest: DynamicContractMethod;
   market_trace_count: DynamicContractMethod;
   market_trace_at: DynamicContractMethod;
+  agent_trace_count: DynamicContractMethod;
+  agent_trace_at: DynamicContractMethod;
   commit_manifest: (args: { agent: string; hash: Buffer; uri: string }, options?: MethodOptions) => Promise<AssembledCall<number>>;
   publish_trace_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
   publish_trace_signed_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; signing_key: Buffer; signature: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
@@ -354,6 +359,13 @@ export class StellarAdapter {
   private readonly restoreBudget: RestoreBudget;
   /** Last non-restore resource fee per contract method, for inline rent estimates. */
   private readonly restoreBaselines = new Map<string, bigint>();
+  private manifestVersion?: number;
+
+  /** Bind subsequent trace publications to the manifest verified at startup. */
+  setManifestVersion(version: number): void {
+    if (!Number.isSafeInteger(version) || version < 1) throw new RangeError("manifest version must be a positive safe integer");
+    this.manifestVersion = version;
+  }
 
   constructor(private readonly opts: StellarAdapterOptions) {
     this.restoreBudget = new RestoreBudget(
@@ -2090,15 +2102,36 @@ export class StellarAdapter {
       trace_hash: hexToBuffer(args.traceHash),
       ipfs_cid: args.ipfsCid,
       decision_hash: hexToBuffer(args.decisionHash),
+      ...(this.manifestVersion === undefined ? {} : { expected_manifest: this.manifestVersion }),
     };
+    const method = this.manifestVersion === undefined ? "publish_decision_trace" : "publish_decision_trace_with_manifest";
     const result = await this.run<TypedReasoningRegistryClient, bigint>(
-      "reasoning_registry",
-      "@oracledesk/bindings-reasoning-registry",
-      "publish_decision_trace",
-      call,
-      (client, options) => client.publish_decision_trace(call, options),
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry", method, call,
+      (client, options) => this.manifestVersion === undefined
+        ? client.publish_decision_trace(call, options)
+        : client.publish_decision_trace_with_manifest(call, options),
     );
     if (result.dryRun) throw new NotSubmittedError("publishDecisionTrace requires live mode");
+    return { traceId: BigInt(result.value) };
+  }
+
+  async publishChainedDecisionTrace(args: {
+    agent: string; marketId: bigint; action: TraceActionType | string; traceHash: string;
+    ipfsCid: string; expectedSeq: bigint; prevTraceHash: Buffer; decisionHash: string;
+  }): Promise<{ traceId: bigint }> {
+    if (this.manifestVersion === undefined) throw new Error("manifest must be checked before publishing a chained decision trace");
+    const call = {
+      agent: args.agent, market_id: args.marketId, action: toTraceAction(args.action),
+      trace_hash: hexToBuffer(args.traceHash), ipfs_cid: args.ipfsCid,
+      expected_seq: args.expectedSeq, prev_trace_hash: args.prevTraceHash,
+      decision_hash: hexToBuffer(args.decisionHash), expected_manifest: this.manifestVersion,
+    };
+    const result = await this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry",
+      "publish_chained_decision_trace_with_manifest", call,
+      (client, options) => client.publish_chained_decision_trace_with_manifest(call, options),
+    );
+    if (result.dryRun) throw new NotSubmittedError("publishChainedDecisionTrace requires live mode");
     return { traceId: BigInt(result.value) };
   }
 

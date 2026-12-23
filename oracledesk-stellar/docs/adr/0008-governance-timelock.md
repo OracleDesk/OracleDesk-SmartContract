@@ -86,9 +86,9 @@ before changing them.
 `scripts/deploy-testnet.sh --timelock` (or `USE_TIMELOCK=1`) deploys the
 timelock first and passes its address as `--admin` to the governed contracts.
 `scripts/wire-timelock.sh` uses deterministic per-contract salts, schedules
-content-addressed batches, stores `{id, eta}` under `.timelock_ops`, and
-reconciles pending operations on reruns. Treasury is skipped with an explicit
-message until it supports the required two-step admin proposal.
+content-addressed batches, stores operation ids under `.timelock_ops`, and
+reconciles pending operations on reruns. It hands over market-core, resolver,
+treasury and reasoning-registry through their two-step admin proposals.
 
 Operators should use `scripts/governance/timelock-cli.ts` (see
 `docs/governance-cli.md`) to encode calls from contract specs, simulate them

@@ -170,4 +170,68 @@ export function encodeCall(
     throw new Error(`encoded args are ${byteLength} bytes, above the ${maxArgsBytes}-byte limit (persistent storage write fee)`);
   }
   return { argsScVal, argsXdr, argsVecXdr: argsVec.toXDR("base64"), echo, byteLength };
+}/** `execute` invokes the target as `()` internally: only unit returns can be scheduled. */
+export function assertUnitReturn(fn: xdr.ScSpecFunctionV0): void {
+  const outputs = fn.outputs();
+  if (outputs.length === 0) return;
+  if (outputs.length === 1) {
+    const out = outputs[0];
+    if (out.switch().value === T.scSpecTypeVoid().value) return;
+    if (out.switch().value === T.scSpecTypeResult().value && out.result().okType().switch().value === T.scSpecTypeVoid().value) return;
+  }
+  throw new Error(
+    `refusing to schedule '${fn.name().toString()}': timelock requires a unit return, got ${outputs.map((o) => typeName(o.switch())).join(", ") || "none"}`,
+  );
+}
+
+function canonical(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object" && value.constructor === Object) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, canonical(v)]));
+  }
+  return value;
+}
+
+export function encodeCall(
+  intent: CallIntent,
+  spec: contract.Spec,
+  maxArgsBytes = Number(process.env.GOVERNANCE_MAX_ARGS_BYTES ?? 16_384),
+): EncodedCall {
+  let fn: xdr.ScSpecFunctionV0;
+  try {
+    fn = spec.getFunc(intent.fn);
+  } catch {
+    throw new Error(`'${intent.fn}' is not exported by the ${intent.contract} spec`);
+  }
+  assertUnitReturn(fn);
+  if (intent.target === intent.timelock && intent.fn !== "set_default_delay") {
+    throw new Error("unsupported self-call: a timelock can only execute set_default_delay on itself");
+  }
+
+  for (const input of fn.inputs()) {
+    const name = input.name().toString();
+    if (!(name in intent.args)) {
+      if (input.type().switch().value === T.scSpecTypeOption().value) {
+        throw new Error(`${intent.fn}: optional field '${name}' is missing; pass null explicitly`);
+      }
+      throw new Error(`${intent.fn}: missing argument '${name}'`);
+    }
+    checkValue(intent.args[name], input.type(), name, spec, new Set());
+  }
+
+  const argsScVal = spec.funcArgsToScVals(intent.fn, intent.args);
+  const argsXdr = argsScVal.map((v) => v.toXDR("base64"));
+  const argsVec = xdr.ScVal.scvVec(argsScVal);
+  const echo = Object.fromEntries(
+    fn.inputs().map((input, i) => {
+      const name = input.name().toString();
+      return [name, canonical(spec.scValToNative(argsScVal[i], input.type()))];
+    }),
+  );
+  const byteLength = argsVec.toXDR().length;
+  if (byteLength > maxArgsBytes) {
+    throw new Error(`encoded args are ${byteLength} bytes, above the ${maxArgsBytes}-byte limit (persistent storage write fee)`);
+  }
+  return { argsScVal, argsXdr, argsVecXdr: argsVec.toXDR("base64"), echo, byteLength };
 }

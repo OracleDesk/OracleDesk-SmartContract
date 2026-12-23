@@ -40,7 +40,6 @@ persist_operation() {
 hand_over() {
   local name=$1 id=$2 current salt calls op_id state output
   if [ -z "$id" ]; then log "$name: no address recorded, skipping"; return 0; fi
-  if [ "$name" = "treasury" ]; then log "treasury: skipped; this deployment does not expose propose_admin"; return 0; fi
   current=$(invoke "$id" admin)
   if [ "$current" = "$TIMELOCK" ]; then log "$name: already governed by the timelock"; return 0; fi
 
