@@ -612,7 +612,7 @@ async function main(): Promise<void> {
     return;
   }
   if (args.length < 2) {
-    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | agent <address> | chain <agent> | export-events <from> <to> [file] | verify-report <file>) [--events file:<decoded-jsonl>|rpc:<from>:<to>] [--sign]");
+    console.error("Usage: audit.ts (trace <traceId> | market <marketId> [--agent <address>] | agent <address> | chain <agent> | export-events <from> <to> [file] | verify-report <file>) [--events file:<decoded-jsonl>|rpc:<from>:<to>] [--sign]");
     process.exit(1);
   }
 
@@ -642,7 +642,13 @@ async function main(): Promise<void> {
   } else if (command === "market") {
     if (!repository.listMarket) throw new Error("registry reader does not support market trace enumeration");
     const traceIds = await repository.listMarket(target);
-    for (const traceId of traceIds) entries.push(await auditTrace(traceId, repository, ipfsGateway));
+    const agentIndex = args.indexOf("--agent");
+    const agentFilter = agentIndex >= 0 ? args[agentIndex + 1] : undefined;
+    if (agentIndex >= 0 && !agentFilter) throw new Error("--agent requires an address");
+    for (const traceId of traceIds) {
+      if (agentFilter && (await repository.get(traceId))?.agent !== agentFilter) continue;
+      entries.push(await auditTrace(traceId, repository, ipfsGateway));
+    }
     entries.sort((a, b) => BigInt(a.traceId) < BigInt(b.traceId) ? -1 : BigInt(a.traceId) > BigInt(b.traceId) ? 1 : 0);
   } else if (command === "agent") {
     if (!repository.listAgent) throw new Error("registry reader does not support agent trace enumeration");
