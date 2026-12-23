@@ -66,6 +66,18 @@ export interface AuditEntry {
   };
   manifestVersion?: number;
 }
+export function signAuditReport(report: AuditReport, secret: string): AuditReport {
+  const keypair = Keypair.fromSecret(secret);
+  const unsigned = { ...report, signer: keypair.publicKey() };
+  return { ...unsigned, signature: keypair.sign(Buffer.from(canonicalize(unsigned), "utf8")).toString("base64") };
+}
+
+export function verifyAuditReport(report: AuditReport): boolean {
+  if (!report.signer || !report.signature) return false;
+  const { signature, ...payload } = report;
+  return Keypair.fromPublicKey(report.signer).verify(Buffer.from(canonicalize(payload), "utf8"), Buffer.from(signature, "base64"));
+}
+
 export interface AuditReport {
   version: 1;
   reportId: string;
@@ -593,8 +605,7 @@ async function main(): Promise<void> {
     if (!path) throw new Error("verify-report requires a report JSON path");
     const report = JSON.parse(readFileSync(path, "utf8")) as AuditReport;
     if (!report.signer || !report.signature) { console.error("report is unsigned"); process.exitCode = 4; return; }
-    const { signature, ...payload } = report;
-    const valid = Keypair.fromPublicKey(report.signer).verify(Buffer.from(canonicalize(payload), "utf8"), Buffer.from(signature, "base64"));
+    const valid = verifyAuditReport(report);
     if (!valid) { console.error("report signature invalid"); process.exitCode = 2; return; }
     console.log("report signature valid");
     process.exitCode = 0;
@@ -701,11 +712,7 @@ async function main(): Promise<void> {
 
   const signingRequested = args.includes("--sign") || Boolean(process.env.AUDIT_SIGNING_KEY);
   if (signingRequested && !process.env.AUDIT_SIGNING_KEY) throw new Error("--sign requires AUDIT_SIGNING_KEY");
-  if (process.env.AUDIT_SIGNING_KEY) {
-    const keypair = Keypair.fromSecret(process.env.AUDIT_SIGNING_KEY);
-    report.signer = keypair.publicKey();
-    report.signature = keypair.sign(Buffer.from(canonicalize(report), "utf8")).toString("base64");
-  }
+  if (process.env.AUDIT_SIGNING_KEY) Object.assign(report, signAuditReport(report, process.env.AUDIT_SIGNING_KEY));
   const outputPath = `audit-report-${report.reportId}.json`;
   writeFileSync(outputPath, JSON.stringify(report, null, 2));
 

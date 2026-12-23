@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalize } from "../core/trace.js";
-import { parseEventLog, verifyTraceHash } from "./audit.js";
+import { parseEventLog, signAuditReport, verifyAuditReport, verifyTraceHash } from "./audit.js";
+import { Keypair } from "@stellar/stellar-sdk";
 
 test("audit verifies the canonical trace hash independent of JSON whitespace and key order", async () => {
   const first = JSON.stringify({ agent: "G...", action: "buy", timestamp: 10, inputs: { amount: "42" } });
@@ -45,4 +46,20 @@ test("audit event logs retain transaction-envelope attribution separately from c
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("audit report signatures cover the canonical report and reject tampering", () => {
+  const report = {
+    version: 1 as const,
+    reportId: "0123456789abcdef",
+    generatedAt: 1,
+    agent: "GAGENT",
+    entries: [],
+    manifestVersions: [],
+    exitCode: 0 as const,
+    summary: { totalTraces: 0, matchedCount: 0, deviationCount: 0, mismatchCount: 0, unverifiableCount: 0 },
+  };
+  const signed = signAuditReport(report, Keypair.random().secret());
+  assert.equal(verifyAuditReport(signed), true);
+  assert.equal(verifyAuditReport({ ...signed, reportId: "fedcba9876543210" }), false);
 });
