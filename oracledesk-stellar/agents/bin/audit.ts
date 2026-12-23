@@ -24,6 +24,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";
 import { canonicalize } from "../core/trace.js";
 import { verifyTraceAttestation } from "../core/signing.js";
+import { reconcileDecodedEvents } from "../core/audit-events.js";
+import type { OracleDeskEvent } from "../core/events/decode.js";
 import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
 import { checkCidAgainstTraceHash, gatewayUrl, parseTraceLocator, verifyChain, type ChainVerdict } from "../core/trace-verification.js";
 export interface AuditTraceRecord {
@@ -69,11 +71,13 @@ export interface AuditEntry {
 }
 
 export interface AuditReport {
+  version: 1;
   reportId: string;
   generatedAt: number;
   agent: string;
   market?: string;
   entries: AuditEntry[];
+  reconciliation?: ReturnType<typeof reconcileDecodedEvents>;
   summary: {
     totalTraces: number;
     matchedCount: number;
@@ -388,10 +392,27 @@ async function auditTrace(
   }
 }
 
+
+function parseEventLog(path: string): OracleDeskEvent[] {
+  const lines = readFileSync(path, "utf8").split(/\\r?\\n/).filter((line) => line.trim().length > 0);
+  return lines.map((line, index) => {
+    let value: unknown;
+    try { value = JSON.parse(line); } catch { throw new Error(`invalid event JSON on line ${index + 1}`); }
+    if (!value || typeof value !== "object" || typeof (value as { kind?: unknown }).kind !== "string") {
+      throw new Error(`event log line ${index + 1} is not a decoded OracleDesk event`);
+    }
+    const event = value as Record<string, unknown>;
+    for (const key of ["marketId", "traceId", "amount", "marketTotal", "dailyTotal", "collateral", "shares", "fee", "reserveYes", "reserveNo", "redeemed", "lpClaimed", "cost", "proceeds", "pnl"]) {
+      if (typeof event[key] === "string" && /^-?\\d+$/.test(event[key] as string)) event[key] = BigInt(event[key] as string);
+    }
+    return event as unknown as OracleDeskEvent;
+  });
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length < 2) {
-    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent>)");
+    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent>) [--events file:<decoded-jsonl>]");
     process.exit(1);
   }
 
@@ -400,6 +421,11 @@ async function main(): Promise<void> {
   if (command === "chain") return runChainAudit(target);
   const ipfsGateway = process.env.IPFS_GATEWAY ?? "https://ipfs.io/ipfs";
 
+  const eventsIndex = args.indexOf("--events");
+  const eventSource = eventsIndex >= 0 ? args[eventsIndex + 1] : undefined;
+  if (eventSource !== undefined && !eventSource.startsWith("file:")) {
+    throw new Error("RPC event retrieval is not wired in this CLI build; use --events file:<decoded-jsonl>");
+  }
   const repository = await loadTraceRepository();
   const entries: AuditEntry[] = [];
 
@@ -416,7 +442,11 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  const eventReconciliation = eventSource?.startsWith("file:")
+    ? reconcileDecodedEvents(parseEventLog(eventSource.slice(5)), entries)
+    : undefined;
   const report: AuditReport = {
+    version: 1,
     reportId: createHash("sha256")
       .update(`${Date.now()}:${target}`)
       .digest("hex")
@@ -425,6 +455,7 @@ async function main(): Promise<void> {
     agent: process.env.AGENT_ADDRESS ?? "unknown",
     market: command === "market" ? target : undefined,
     entries,
+    ...(eventReconciliation ? { reconciliation: eventReconciliation } : {}),
     summary: {
       totalTraces: entries.length,
       matchedCount: entries.filter((e) => e.verdict === "match").length,

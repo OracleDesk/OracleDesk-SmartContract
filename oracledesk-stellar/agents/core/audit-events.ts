@@ -1,0 +1,85 @@
+import type { OracleDeskEvent } from "./events/decode.js";
+import type { AuditEntry } from "../bin/audit.js";
+import { reconcileAuditEvents, type AuditDecision, type AuditAction, type ReconciliationResult } from "./audit-reconciliation.js";
+
+export interface AuditEventReconciliation {
+  results: ReconciliationResult[];
+  unattributedEventIds: string[];
+}
+const eventIndex = (id: string): number => {
+  const tail = id.split("-").at(-1);
+  const parsed = Number(tail);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+};
+const bigintValue = (value: unknown): bigint | undefined => {
+  try {
+    if (typeof value === "bigint") return value;
+    if (typeof value === "string" && /^-?\d+$/.test(value)) return BigInt(value);
+    if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value);
+  } catch { /* invalid fixture */ }
+  return undefined;
+};
+const lowerSide = (value: string | undefined): string | undefined =>
+  value === undefined ? undefined : value.toLowerCase();
+
+/**
+ * Reconcile decoded JSONL events with the verified registry trace entries.
+ * Buy attribution comes from TradeAuthorized (which carries the agent) joined
+ * to the market-core Trade in the same transaction. A Trade without that
+ * treasury envelope attribution is surfaced as a gap, never guessed.
+ */
+export function reconcileDecodedEvents(
+  events: readonly OracleDeskEvent[],
+  traces: readonly AuditEntry[],
+): AuditEventReconciliation {
+  const entriesByTrace = new Map(traces.map((entry) => [entry.traceId, entry]));
+  const decisions: AuditDecision[] = [];
+  const actions: AuditAction[] = [];
+  const unattributedEventIds: string[] = [];
+  const trades = events.filter((event) => event.kind === "Trade");
+  const authorized = events.filter((event) => event.kind === "TradeAuthorized");
+  const usedTradeIds = new Set<string>();
+
+  for (const event of events) {
+    if (event.kind !== "TracePublished") continue;
+    const entry = entriesByTrace.get(event.traceId.toString());
+    if (!entry) continue;
+    const inputs = entry.traceContent.inputs;
+    const order = inputs.order && typeof inputs.order === "object" ? inputs.order as Record<string, unknown> : {};
+    const amount = bigintValue(order.collateralIn ?? order.sharesIn);
+    const minOutput = bigintValue(order.minSharesOut ?? order.minCollateralOut);
+    decisions.push({
+      traceId: event.traceId.toString(), agent: event.agent, marketId: event.marketId.toString(),
+      action: event.action.toLowerCase(), ledger: event.ledger, eventIndex: eventIndex(event.id),
+      ...(lowerSide(typeof order.outcome === "string" ? order.outcome : undefined) ? { side: lowerSide(order.outcome as string) } : {}),
+      ...(amount === undefined ? {} : { amount }),
+      ...(minOutput === undefined ? {} : { minOutput }),
+    });
+  }
+
+  for (const auth of authorized) {
+    if (auth.kind !== "TradeAuthorized") continue;
+    const trade = trades.find((candidate) =>
+      candidate.kind === "Trade" && candidate.txHash === auth.txHash && candidate.marketId === auth.marketId,
+    );
+    if (!trade || trade.kind !== "Trade") {
+      actions.push({
+        actionId: auth.txHash, agent: auth.agent, marketId: auth.marketId.toString(), action: "buy",
+        ledger: auth.ledger, eventIndex: eventIndex(auth.id), amount: auth.amount,
+      });
+      continue;
+    }
+    usedTradeIds.add(trade.id);
+    actions.push({
+      actionId: auth.txHash, agent: auth.agent, marketId: auth.marketId.toString(),
+      action: trade.isBuy ? "buy" : "sell", ledger: trade.ledger, eventIndex: eventIndex(trade.id),
+      side: trade.outcome.toLowerCase(), amount: trade.isBuy ? trade.collateral : trade.shares,
+      output: trade.isBuy ? trade.shares : trade.collateral,
+    });
+  }
+
+  for (const trade of trades) {
+    if (trade.kind === "Trade" && !usedTradeIds.has(trade.id)) unattributedEventIds.push(trade.id);
+  }
+  return { results: reconcileAuditEvents(decisions, actions), unattributedEventIds: unattributedEventIds.sort() };
+}
