@@ -11,7 +11,8 @@
     "agent",
     "entries",
     "exitCode",
-    "summary"
+    "summary",
+    "manifestVersions"
   ],
   "properties": {
     "version": {
@@ -208,6 +209,26 @@
     },
     "signature": {
       "type": "string"
+    },
+    "manifestVersions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "version",
+          "count"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
     }
   },
   "$defs": {

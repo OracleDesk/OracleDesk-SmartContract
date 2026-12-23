@@ -71,6 +71,7 @@ export interface AuditEntry {
   timestamp: number;
   signature?: string;
   integrity?: { hash: "ok" | "mismatch" | "unavailable"; cid: "ok" | "trace-hash-only" | "mismatch"; signature: "ok" | "bad" | "unsigned"; registryVerdict?: string };
+  manifestVersion?: number;
 }
 
 export interface AuditReport {
@@ -398,6 +399,7 @@ async function auditTrace(
         timestamp: traceData.timestamp,
       },
       integrity: { hash: "ok", cid: cidCheck.level === "cid-multihash" ? "ok" : "trace-hash-only", signature: signatureStatus, registryVerdict: record.verdict?.tag },
+      manifestVersion: record.manifest?.version,
       verdict: "unverifiable",
       deviationReason: "trace integrity verified; on-chain event reconciliation is not available from the registry-only reader",
       timestamp: Date.now(),
@@ -653,6 +655,12 @@ async function main(): Promise<void> {
     unattributedEventIds: eventReconciliation?.unattributedEventIds,
     eventSourceGap,
   });
+  const manifestVersionCounts = new Map<number, number>();
+  for (const entry of entries) if (entry.manifestVersion !== undefined) {
+    manifestVersionCounts.set(entry.manifestVersion, (manifestVersionCounts.get(entry.manifestVersion) ?? 0) + 1);
+  }
+  const manifestVersions = [...manifestVersionCounts.entries()].sort(([a], [b]) => a - b).map(([version, count]) => ({ version, count }));
+
   const report: AuditReport = {
     version: 1,
     reportId: createHash("sha256").update(reportSeed).digest("hex").slice(0, 16),
@@ -662,6 +670,7 @@ async function main(): Promise<void> {
     entries,
     ...(eventReconciliation ? { reconciliation: eventReconciliation } : {}),
     ...(eventSourceGap ? { eventSourceGap } : {}),
+    manifestVersions,
     exitCode,
     summary: {
       totalTraces: entries.length,
