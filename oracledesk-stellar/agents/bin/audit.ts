@@ -506,7 +506,7 @@ async function fetchRpcEvents(startLedger: number, endLedger: number): Promise<R
   return { events: events.filter((event) => event.ledger >= startLedger && event.ledger <= endLedger), transactionCalls, ...(retentionGap ? { retentionGap } : {}) };
 }
 
-function parseEventLog(path: string): ParsedEventLog {
+export function parseEventLog(path: string): ParsedEventLog {
   const lines = readFileSync(path, "utf8").split(/\r?\n/).filter((line) => line.trim().length > 0);
   const events: OracleDeskEvent[] = [];
   const transactionCalls: AuditTransactionCall[] = [];
