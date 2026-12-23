@@ -25,8 +25,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";
 import { canonicalize } from "../core/trace.js";
 import { verifyTraceAttestation } from "../core/signing.js";
-import { reconcileDecodedEvents } from "../core/audit-events.js";
-import type { OracleDeskEvent } from "../core/events/decode.js";
+import { reconcileDecodedEvents, type AuditTransactionCall } from "../core/audit-events.js";
+import { EventDecoder, type OracleDeskEvent } from "../core/events/decode.js";
 import type { ChainEntryRead, Deployments, StellarAdapter } from "../stellar/adapter.js";
 import { checkCidAgainstTraceHash, gatewayUrl, parseTraceLocator, verifyChain, type ChainVerdict } from "../core/trace-verification.js";
 export interface AuditTraceRecord {
@@ -34,46 +34,36 @@ export interface AuditTraceRecord {
   ipfsCid: string;
   traceHash: string;
   verdict?: { tag: string };
+  manifest?: { version: number; hash: string };
+  agent?: string;
+  marketId?: bigint;
+  action?: import("../core/trace.js").TraceActionType;
+  signature?: { publicKey: Buffer; signature: Buffer };
 }
 export interface AuditTraceRepository {
   get(traceId: string): Promise<AuditTraceRecord | undefined>;
   listMarket?(marketId: string): Promise<string[]>;
   listAgent?(agent: string): Promise<string[]>;
 }
-
 export interface AuditEntry {
   traceId: string;
-  recordedDecision: {
-    action: string;
-    amount: string;
-    minSharesOut: string;
-  };
-  reDerivedDecision: {
-    action: string;
-    amount: string;
-    minSharesOut: string;
-  };
-  onChainEffect: {
-    txHash: string;
-    amount: string;
-    shares: string;
-  };
-  traceContent: {
-    hash: string;
-    inputs: Record<string, unknown>;
-    strategyVersion: string;
-    timestamp: number;
-  };
+  recordedDecision: { action: string; amount: string; minSharesOut: string };
+  reDerivedDecision: { action: string; amount: string; minSharesOut: string };
+  onChainEffect: { txHash: string; amount: string; shares: string };
+  traceContent: { hash: string; inputs: Record<string, unknown>; strategyVersion: string; timestamp: number };
   verdict: "match" | "deviation" | "mismatch" | "unverifiable";
-  /** #322: publish-time action/state validation of the trace. */
   validation?: ValidationClass;
   deviationReason?: string;
   timestamp: number;
   signature?: string;
-  integrity?: { hash: "ok" | "mismatch" | "unavailable"; cid: "ok" | "trace-hash-only" | "mismatch"; signature: "ok" | "bad" | "unsigned"; registryVerdict?: string };
+  integrity?: {
+    hash: "ok" | "mismatch" | "unavailable";
+    cid: "ok" | "trace-hash-only" | "mismatch";
+    signature: "ok" | "bad" | "unsigned";
+    registryVerdict?: string;
+  };
   manifestVersion?: number;
 }
-
 export interface AuditReport {
   version: 1;
   reportId: string;
@@ -82,6 +72,8 @@ export interface AuditReport {
   market?: string;
   entries: AuditEntry[];
   reconciliation?: ReturnType<typeof reconcileDecodedEvents>;
+  eventSourceGap?: string;
+  manifestVersions: Array<{ version: number; count: number }>;
   exitCode: 0 | 2 | 3 | 4;
   summary: {
     totalTraces: number;
@@ -90,6 +82,7 @@ export interface AuditReport {
     mismatchCount: number;
     unverifiableCount: number;
   };
+  signer?: string;
   signature?: string;
 }
 
