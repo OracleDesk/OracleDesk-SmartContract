@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalize } from "../core/trace.js";
-import { parseEventLog, signAuditReport, verifyAuditReport, verifyTraceHash } from "./audit.js";
+import { parseEventLog, signAuditReport, validationClass, verifyAuditReport, verifyTraceHash } from "./audit.js";
 import { Keypair } from "@stellar/stellar-sdk";
 
 test("audit verifies the canonical trace hash independent of JSON whitespace and key order", async () => {
@@ -58,6 +58,16 @@ test("exported event logs preserve RPC retention gaps for offline audits", () =>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("audit preserves every non-valid registry verdict instead of treating it as Valid", () => {
+  assert.equal(validationClass({ tag: "Valid" }), "ok");
+  assert.equal(validationClass({ tag: "Late" }), "late");
+  assert.equal(validationClass({ tag: "HashMismatch" }), "rejected");
+  assert.equal(validationClass({ tag: "Flagged" }), "rejected");
+  assert.equal(validationClass({ tag: "AgentRevokedAfter" }), "rejected");
+  assert.equal(validationClass({ tag: "KeyCompromised" }), "rejected");
+  assert.equal(validationClass(undefined), "legacy-unchecked");
 });
 
 test("audit report signatures cover the canonical report and reject tampering", () => {

@@ -158,11 +158,13 @@ export interface AuditReport {
  * `legacy-unchecked`: no verdict available (e.g. a trace published before
  * action/state validation existed, or a registry that cannot be read).
  */
-export type ValidationClass = "ok" | "late" | "legacy-unchecked";
+export type ValidationClass = "ok" | "late" | "legacy-unchecked" | "rejected";
 
 export function validationClass(verdict: { tag: string } | undefined): ValidationClass {
   if (!verdict) return "legacy-unchecked";
-  return verdict.tag === "Late" ? "late" : "ok";
+  if (verdict.tag === "Valid") return "ok";
+  if (verdict.tag === "Late") return "late";
+  return "rejected";
 }
 
 /**
@@ -765,7 +767,7 @@ async function main(): Promise<void> {
     }
   }
   const integrityFailure = entries.some((entry) =>
-    entry.integrity?.merkle === "bad" || entry.integrity?.signature === "bad" ||
+    entry.integrity?.merkle === "bad" || entry.integrity?.signature === "bad" || entry.validation === "rejected" ||
     /hash mismatch|CID multihash does not match|unsupported or invalid trace schema|signature is invalid|chain verification failed/i.test(entry.deviationReason ?? ""),
   );
   const reconciliationFailure = Boolean(eventReconciliation?.results.some((result) => result.status !== "ok"));
