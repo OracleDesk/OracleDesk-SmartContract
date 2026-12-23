@@ -999,7 +999,7 @@ impl ReasoningRegistry {
         if uri.is_empty() { return Err(Error::EmptyCid); }
         if uri.len() > MAX_CID_LEN { return Err(Error::CidTooLong); }
         let previous: Option<ManifestRecord> = env.storage().persistent().get(&DataKey::ManifestHead(agent.clone()));
-        if previous.as_ref().is_some_and(|head| head.hash == hash) { return Err(Error::ManifestUnchanged); }
+        if let Some(head) = previous.as_ref() { if head.hash == hash { return Err(Error::ManifestUnchanged); } }
         let version = previous.map_or(1, |head| head.version.saturating_add(1));
         let manifest = ManifestRecord { hash: hash.clone(), uri, version, committed_at: env.ledger().timestamp(), ledger: env.ledger().sequence() };
         let target = ttl::long_lived_target(&env);
@@ -1032,6 +1032,47 @@ impl ReasoningRegistry {
         if Self::load_agent(&env, &agent).is_none() { return Err(Error::AgentNotRegistered); }
         env.storage().persistent().set(&DataKey::ManifestRequired(agent), &required);
         Ok(())
+    }
+
+    /// Publishes only if the agent's current manifest is the version used
+    /// to build the trace. The check and write share one Soroban invocation,
+    /// preventing a manifest rotation race (#347).
+    pub fn publish_trace_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        let (id, _) = Self::publish_unchained_impl(&env, agent, market_id, action, trace_hash, ipfs_cid)?;
+        Ok(id)
+    }
+
+    /// Chained publication with an atomic manifest-version precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_chained_trace_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        let (id, _) = Self::publish_chained_impl(
+            &env, agent, market_id, action, trace_hash, ipfs_cid, expected_seq, prev_trace_hash,
+        )?;
+        Ok(id)
     }
 
     pub fn publish_trace(
