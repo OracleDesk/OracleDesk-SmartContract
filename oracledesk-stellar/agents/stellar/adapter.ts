@@ -1776,7 +1776,8 @@ export class StellarAdapter {
     ipfs_cid: string;
     expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
-    if (args.expected_manifest !== undefined) return this.publishTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_manifest: args.expected_manifest });
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1840,7 +1841,8 @@ export class StellarAdapter {
     signature: Buffer;
     expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
-    if (args.expected_manifest !== undefined) return this.publishTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, signing_key: args.signing_key, signature: args.signature, expected_manifest: args.expected_manifest });
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, signing_key: args.signing_key, signature: args.signature, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1863,7 +1865,8 @@ export class StellarAdapter {
     prev_trace_hash: Buffer;
     expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
-    if (args.expected_manifest !== undefined) return this.publishChainedTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, expected_manifest: args.expected_manifest });
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishChainedTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1927,7 +1930,8 @@ export class StellarAdapter {
     signature: Buffer;
     expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
-    if (args.expected_manifest !== undefined) return this.publishChainedTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, signing_key: args.signing_key, signature: args.signature, expected_manifest: args.expected_manifest });
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishChainedTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, signing_key: args.signing_key, signature: args.signature, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(

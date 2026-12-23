@@ -36,13 +36,25 @@ test("audit event logs retain transaction-envelope attribution separately from c
     writeFileSync(path, [
       JSON.stringify({ kind: "TransactionCall", txHash: "tx-1", callIndex: 0, functionName: "agent_sell_v2", agent: "GAGENT", marketIds: ["7"], action: "sell", side: "yes", amount: "250" }),
       JSON.stringify({ kind: "Trade", id: "1-2", ledger: 10, closedAt: 100, txHash: "tx-1", contract: "market_core", contractId: "C...", marketId: "7", trader: "CTREASURY", outcome: "Yes", isBuy: false, collateral: "200", shares: "250", fee: "1", reserveYes: "900", reserveNo: "1100" }),
-    ].join("\\n") + "\\n");
+    ].join("\n") + "\n");
     const parsed = parseEventLog(path);
     assert.equal(parsed.events.length, 1);
     assert.equal(parsed.events[0]?.marketId, 7n);
     assert.equal(parsed.transactionCalls.length, 1);
     assert.equal(parsed.transactionCalls[0]?.agent, "GAGENT");
     assert.equal(parsed.transactionCalls[0]?.amount, 250n);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("exported event logs preserve RPC retention gaps for offline audits", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oracledesk-audit-gap-"));
+  const path = join(dir, "events.jsonl");
+  try {
+    writeFileSync(path, JSON.stringify({ kind: "EventSourceGap", message: "RPC retention begins at ledger 50; requested from 10" }) + "\n");
+    const parsed = parseEventLog(path);
+    assert.equal(parsed.retentionGap, "RPC retention begins at ledger 50; requested from 10");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

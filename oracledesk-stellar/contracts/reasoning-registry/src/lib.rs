@@ -1054,6 +1054,31 @@ impl ReasoningRegistry {
         Ok(id)
     }
 
+    /// Chained decision trace publication with an atomic manifest precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_chained_decision_trace_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        decision_hash: BytesN<32>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        Self::check_decision_action(&action)?;
+        let (id, target) = Self::publish_chained_impl(
+            &env, agent, market_id, action, trace_hash, ipfs_cid, expected_seq, prev_trace_hash,
+        )?;
+        Self::put_class(&env, &DataKey::TraceDecision(id), &decision_hash, target);
+        Ok(id)
+    }
+
     /// Chained publication with an atomic manifest-version precondition.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_chained_trace_with_manifest(
@@ -5372,6 +5397,25 @@ mod test {
         assert_eq!(client.try_publish_chained_trace_with_manifest(&agent, &NO_MARKET, &action, &second_hash, &second_uri, &1, &zero_hash, &2), Err(Ok(Error::ManifestChanged)));
         let second_id = client.publish_chained_trace_with_manifest(&agent, &NO_MARKET, &action, &second_hash, &second_uri, &1, &zero_hash, &1);
         assert_eq!(client.trace_manifest(&second_id).unwrap().version, 1);
+    }
+
+    #[test]
+    fn decision_trace_publication_checks_and_records_manifest_version() {
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[3u8; 32]);
+        let uri = String::from_str(&env, "ipfs://decision-manifest");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &uri), 1);
+        let trace_hash = BytesN::from_array(&env, &[4u8; 32]);
+        let decision_hash = BytesN::from_array(&env, &[5u8; 32]);
+        let action = TraceAction::CreateMarket;
+        let trace_uri = String::from_str(&env, "ipfs://decision-trace");
+        assert_eq!(
+            client.try_publish_decision_trace_with_manifest(&agent, &NO_MARKET, &action, &trace_hash, &trace_uri, &decision_hash, &2),
+            Err(Ok(Error::ManifestChanged)),
+        );
+        let id = client.publish_decision_trace_with_manifest(&agent, &NO_MARKET, &action, &trace_hash, &trace_uri, &decision_hash, &1);
+        assert_eq!(client.trace_manifest(&id).unwrap().version, 1);
     }
 
     #[test]

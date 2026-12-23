@@ -459,7 +459,7 @@ async function auditTrace(
 }
 
 
-interface ParsedEventLog { events: OracleDeskEvent[]; transactionCalls: AuditTransactionCall[]; }
+interface ParsedEventLog { events: OracleDeskEvent[]; transactionCalls: AuditTransactionCall[]; retentionGap?: string; }
 
 interface RpcEventRange extends ParsedEventLog { retentionGap?: string; }
 
@@ -567,11 +567,17 @@ export function parseEventLog(path: string): ParsedEventLog {
   const lines = readFileSync(path, "utf8").split(/\r?\n/).filter((line) => line.trim().length > 0);
   const events: OracleDeskEvent[] = [];
   const transactionCalls: AuditTransactionCall[] = [];
+  let retentionGap: string | undefined;
   lines.forEach((line, index) => {
     let value: unknown;
     try { value = JSON.parse(line); } catch { throw new Error("invalid event JSON on line " + (index + 1)); }
     if (!value || typeof value !== "object" || typeof (value as { kind?: unknown }).kind !== "string") throw new Error("event log line " + (index + 1) + " is not a decoded OracleDesk event");
     const event = value as Record<string, unknown>;
+    if (event.kind === "EventSourceGap") {
+      if (typeof event.message !== "string" || event.message.length === 0) throw new Error("event log line " + (index + 1) + " has an invalid EventSourceGap");
+      retentionGap = event.message;
+      return;
+    }
     if (event.kind === "TransactionCall") {
       if (typeof event.txHash !== "string" || typeof event.agent !== "string" || !Array.isArray(event.marketIds) || typeof event.action !== "string" || !["buy", "sell", "redeem", "claim_remainder"].includes(event.action)) throw new Error("event log line " + (index + 1) + " has an invalid TransactionCall");
       if (typeof event.amount === "string" && /^-?\d+$/.test(event.amount)) event.amount = BigInt(event.amount);
@@ -581,7 +587,7 @@ export function parseEventLog(path: string): ParsedEventLog {
     for (const key of ["marketId", "traceId", "amount", "marketTotal", "dailyTotal", "collateral", "shares", "fee", "reserveYes", "reserveNo", "redeemed", "lpClaimed", "cost", "proceeds", "pnl"]) if (typeof event[key] === "string" && /^-?\d+$/.test(event[key] as string)) event[key] = BigInt(event[key] as string);
     events.push(event as unknown as OracleDeskEvent);
   });
-  return { events, transactionCalls };
+  return { events, transactionCalls, ...(retentionGap ? { retentionGap } : {}) };
 }
 
 async function main(): Promise<void> {
@@ -592,11 +598,12 @@ async function main(): Promise<void> {
     if (!args[1] || !args[2]) throw new Error("export-events requires <startLedger> <endLedger> [output.jsonl]");
     const output = args[3] ?? ("events-" + start + "-" + end + ".jsonl");
     const fetched = await fetchRpcEvents(start, end);
-    const serialized = [...fetched.events, ...fetched.transactionCalls].map((event) =>
+    const exportRecords = [...fetched.events, ...fetched.transactionCalls, ...(fetched.retentionGap ? [{ kind: "EventSourceGap", message: fetched.retentionGap }] : [])];
+    const serialized = exportRecords.map((event) =>
       JSON.stringify(event, (_key, value) => typeof value === "bigint" ? value.toString() : value),
     );
     writeFileSync(output, serialized.join("\n") + (serialized.length ? "\n" : ""));
-    console.log("Exported " + fetched.events.length + " decoded events and " + fetched.transactionCalls.length + " transaction calls to " + output);
+    console.log("Exported " + fetched.events.length + " decoded events and " + fetched.transactionCalls.length + " transaction calls to " + output + (fetched.retentionGap ? " (INCOMPLETE: retention gap recorded)" : ""));
     if (fetched.retentionGap) { console.error("INCOMPLETE: " + fetched.retentionGap); process.exitCode = 4; }
     return;
   }
@@ -625,12 +632,15 @@ async function main(): Promise<void> {
   const eventSource = eventsIndex >= 0 ? args[eventsIndex + 1] : undefined;
   let eventSourceGap: string | undefined;
   let parsedEvents: ParsedEventLog | undefined;
-  if (eventSource?.startsWith("file:")) parsedEvents = parseEventLog(eventSource.slice(5));
+  if (eventSource?.startsWith("file:")) {
+    parsedEvents = parseEventLog(eventSource.slice(5));
+    eventSourceGap = parsedEvents.retentionGap;
+  }
   else if (eventSource?.startsWith("rpc:")) {
     const range = eventSource.slice(4).split(":").map(Number);
     if (range.length !== 2) throw new Error("RPC events source must be rpc:<from-ledger>:<to-ledger>");
     const fetched = await fetchRpcEvents(range[0]!, range[1]!);
-    parsedEvents = { events: fetched.events, transactionCalls: fetched.transactionCalls };
+    parsedEvents = { events: fetched.events, transactionCalls: fetched.transactionCalls, ...(fetched.retentionGap ? { retentionGap: fetched.retentionGap } : {}) };
     eventSourceGap = fetched.retentionGap;
   } else if (eventSource !== undefined) throw new Error("events source must be file:<decoded-jsonl> or rpc:<from-ledger>:<to-ledger>");
   const repository = await loadTraceRepository();

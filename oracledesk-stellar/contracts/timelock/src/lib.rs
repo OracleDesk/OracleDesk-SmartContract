@@ -1229,7 +1229,7 @@ impl Timelock {
     fn hash_calls_inner(env: &Env, calls: &Vec<Call>, predecessor: &Option<BytesN<32>>, salt: &BytesN<32>, portable: bool) -> BytesN<32> {
         let mut preimage = Bytes::from_slice(env, BATCH_DOMAIN);
         if !portable {
-            preimage.append(&env.ledger().network_id().into_bytes());
+            preimage.append(&env.ledger().network_id().into());
             preimage.append(&env.current_contract_address().to_xdr(env));
         }
         preimage.append(&calls.clone().to_xdr(env));

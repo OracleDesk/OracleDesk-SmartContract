@@ -765,3 +765,25 @@ attribution are reported as incomplete evidence. Exit codes are 0 for a clean
 audit, 2 for integrity/signature failures, 3 for reconciliation failures, and 4
 when required evidence is incomplete. Reports use version 1 and include a
 stable report identifier and optional Ed25519 signature.
+
+
+## Trace audit CLI (#345)
+
+The audit CLI verifies registry records and content-addressed traces, then reconciles
+decisions with market-core and treasury events without re-executing strategies.
+
+```bash
+npx tsx bin/audit.ts trace <trace-id>
+npx tsx bin/audit.ts market <market-id> --events rpc:<from-ledger>:<to-ledger>
+npx tsx bin/audit.ts agent <agent-address> --events file:<decoded-events.jsonl>
+npx tsx bin/audit.ts export-events <from-ledger> <to-ledger> [events.jsonl]
+AUDIT_SIGNING_KEY=S... npx tsx bin/audit.ts market <market-id> --events rpc:<from>:<to> --sign
+npx tsx bin/audit.ts verify-report <audit-report.json>
+```
+
+JSONL exports include decoded contract events, transaction-envelope calls, and an
+`EventSourceGap` record whenever the RPC retention window omitted requested history.
+Offline audits preserve that gap and return exit code 4. Exit codes are 0 for a
+clean reconciliation, 2 for integrity/signature failure, 3 for reconciliation
+failure, and 4 when evidence is incomplete. Reports use schema version 1, stable
+report identifiers, manifest-version counts, and optional Ed25519 signatures.

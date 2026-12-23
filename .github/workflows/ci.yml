@@ -235,6 +235,9 @@ jobs:
       - name: Generate bindings from the built wasm
         run: ./scripts/gen-bindings.sh
 
+      - name: Verify generated binding wasm hashes
+        run: ./scripts/check-bindings-generated.sh
+
       - name: Check interface compatibility and versions
         env:
           INTERFACE_BASE_REF: origin/${{ github.base_ref || 'develop' }}
@@ -301,7 +304,7 @@ jobs:
           chmod +x /tmp/shfmt
           sudo mv /tmp/shfmt /usr/local/bin/shfmt
       - name: ShellCheck
-        run: shellcheck scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
+        run: shellcheck scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/check-bindings-generated.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
       - name: shfmt
         run: shfmt -i 2 -ci -d scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
       - name: Run bats script tests

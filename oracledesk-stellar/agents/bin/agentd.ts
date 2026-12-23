@@ -272,6 +272,7 @@ function defaultFactories(
     });
     cfg.env.MANIFEST_VERSION = String(result.version);
     cfg.env.MANIFEST_HASH = result.hash;
+    adapter.setManifestVersion(result.version);
     checkedManifests.add(key);
   };
   /**
