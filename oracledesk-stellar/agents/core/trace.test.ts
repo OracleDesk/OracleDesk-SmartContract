@@ -1,3 +1,4 @@
+import { buildTraceV3 } from "./trace.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -256,4 +257,29 @@ test("decisionHash rejects i128 values outside two's complement range", () => {
   assert.throws(() => decisionHash({ ...base, bound: 1n << 127n }), /i128 out of range/);
   assert.throws(() => decisionHash({ ...base, bound: -(1n << 127n) - 1n }), /i128 out of range/);
   assert.doesNotThrow(() => decisionHash({ ...base, bound: -(1n << 127n) }));
+});
+
+test("buildTraceV3 binds a positive registry manifest version and hash", () => {
+  const built = buildTraceV3({
+    agent: "trader",
+    marketId: null,
+    action: "skip",
+    reasoning: "no eligible market",
+    inputs: {},
+    manifest: { version: 2, hash: "ab".repeat(32) },
+    timestamp: 1,
+  });
+  assert.equal(built.trace.schemaVersion, 3);
+  assert.deepEqual(built.trace.manifest, { version: 2, hash: "ab".repeat(32) });
+  assert.equal(JSON.parse(built.json).manifest.hash, "ab".repeat(32));
+  assert.equal(built.hash.length, 64);
+  assert.throws(() => buildTraceV3({
+    agent: "trader",
+    marketId: null,
+    action: "skip",
+    reasoning: "invalid manifest",
+    inputs: {},
+    manifest: { version: 0, hash: "ab".repeat(32) },
+    timestamp: 1,
+  }), /manifest/);
 });
