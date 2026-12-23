@@ -2197,6 +2197,27 @@ impl ReasoningRegistry {
         Ok(out)
     }
 
+    /// Signed publication with an atomic manifest-version precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_trace_signed_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        signing_key: BytesN<32>,
+        signature: BytesN<64>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        Self::publish_trace_signed(
+            env, agent, market_id, action, trace_hash, ipfs_cid, signing_key, signature,
+        )
+    }
+
     pub fn publish_trace_signed(
         env: Env,
         agent: Address,
@@ -5327,6 +5348,35 @@ mod test {
         let id = client.publish_chained_trace_signed_with_manifest(
             args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, &1,
         );
+        let record = client.trace_manifest(&id).unwrap();
+        assert_eq!(record.version, 1);
+        assert_eq!(record.hash, manifest_hash);
+    }
+
+    #[test]
+    fn signed_trace_is_bound_to_the_expected_manifest_version() {
+        use ed25519_dalek::Signer;
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[8u8; 32]);
+        let manifest_uri = String::from_str(&env, "ipfs://manifest-signed");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &manifest_uri), 1);
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]);
+        let pk = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let bind = env.as_contract(&client.address, || ReasoningRegistry::key_bind_message(&env, &agent, &pk));
+        client.add_signing_key(&agent, &pk, &BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&bind)).to_bytes()));
+
+        let hash = BytesN::from_array(&env, &[6u8; 32]);
+        let action = TraceAction::ProposeMarket;
+        let message = env.as_contract(&client.address, || ReasoningRegistry::trace_attestation_message(&env, &agent, NO_MARKET, &action, &hash));
+        let signature = BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&message)).to_bytes());
+        let uri = String::from_str(&env, "ipfs://signed-trace");
+        assert_eq!(
+            client.try_publish_trace_signed_with_manifest(&agent, &NO_MARKET, &action, &hash, &uri, &pk, &signature, &2),
+            Err(Ok(Error::ManifestChanged)),
+        );
+        let id = client.publish_trace_signed_with_manifest(&agent, &NO_MARKET, &action, &hash, &uri, &pk, &signature, &1);
         let record = client.trace_manifest(&id).unwrap();
         assert_eq!(record.version, 1);
         assert_eq!(record.hash, manifest_hash);

@@ -242,6 +242,8 @@ pub struct TraceArgs {
     pub signed: bool,
     pub signing_key: BytesN<32>,
     pub signature: BytesN<64>,
+    /// Expected registry manifest version; `None` preserves legacy publication.
+    pub expected_manifest: Option<u32>,
 }
 
 #[contracttype]
@@ -739,6 +741,7 @@ impl Router {
                 signed: false,
                 signing_key: zero32,
                 signature: zero64,
+                expected_manifest: None,
             },
         )
     }
@@ -848,24 +851,53 @@ impl Router {
             trace.trace_hash.clone().into_val(env),
             trace.ipfs_cid.clone().into_val(env),
         ];
-        match (trace.chained, trace.signed) {
-            (false, false) => Self::invoke_publish(env, registry, "publish_trace", args),
-            (true, false) => {
-                args.push_back(trace.chain_expected_seq.into_val(env));
-                args.push_back(trace.chain_prev_trace_hash.clone().into_val(env));
-                Self::invoke_publish(env, registry, "publish_chained_trace", args)
+        if let Some(expected_manifest) = trace.expected_manifest {
+            match (trace.chained, trace.signed) {
+                (false, false) => {
+                    args.push_back(expected_manifest.into_val(env));
+                    Self::invoke_publish(env, registry, "publish_trace_with_manifest", args)
+                }
+                (true, false) => {
+                    args.push_back(trace.chain_expected_seq.into_val(env));
+                    args.push_back(trace.chain_prev_trace_hash.clone().into_val(env));
+                    args.push_back(expected_manifest.into_val(env));
+                    Self::invoke_publish(env, registry, "publish_chained_trace_with_manifest", args)
+                }
+                (false, true) => {
+                    args.push_back(trace.signing_key.clone().into_val(env));
+                    args.push_back(trace.signature.clone().into_val(env));
+                    args.push_back(expected_manifest.into_val(env));
+                    Self::invoke_publish(env, registry, "publish_trace_signed_with_manifest", args)
+                }
+                (true, true) => {
+                    args.push_back(trace.chain_expected_seq.into_val(env));
+                    args.push_back(trace.chain_prev_trace_hash.clone().into_val(env));
+                    args.push_back(trace.signing_key.clone().into_val(env));
+                    args.push_back(trace.signature.clone().into_val(env));
+                    args.push_back(expected_manifest.into_val(env));
+                    Self::invoke_publish(env, registry, "publish_chained_trace_signed_with_manifest", args)
+                }
             }
-            (false, true) => {
-                args.push_back(trace.signing_key.clone().into_val(env));
-                args.push_back(trace.signature.clone().into_val(env));
-                Self::invoke_publish(env, registry, "publish_trace_signed", args)
-            }
-            (true, true) => {
-                args.push_back(trace.chain_expected_seq.into_val(env));
-                args.push_back(trace.chain_prev_trace_hash.clone().into_val(env));
-                args.push_back(trace.signing_key.clone().into_val(env));
-                args.push_back(trace.signature.clone().into_val(env));
-                Self::invoke_publish(env, registry, "publish_chained_trace_signed", args)
+        } else {
+            match (trace.chained, trace.signed) {
+                (false, false) => Self::invoke_publish(env, registry, "publish_trace", args),
+                (true, false) => {
+                    args.push_back(trace.chain_expected_seq.into_val(env));
+                    args.push_back(trace.chain_prev_trace_hash.clone().into_val(env));
+                    Self::invoke_publish(env, registry, "publish_chained_trace", args)
+                }
+                (false, true) => {
+                    args.push_back(trace.signing_key.clone().into_val(env));
+                    args.push_back(trace.signature.clone().into_val(env));
+                    Self::invoke_publish(env, registry, "publish_trace_signed", args)
+                }
+                (true, true) => {
+                    args.push_back(trace.chain_expected_seq.into_val(env));
+                    args.push_back(trace.chain_prev_trace_hash.clone().into_val(env));
+                    args.push_back(trace.signing_key.clone().into_val(env));
+                    args.push_back(trace.signature.clone().into_val(env));
+                    Self::invoke_publish(env, registry, "publish_chained_trace_signed", args)
+                }
             }
         }
     }

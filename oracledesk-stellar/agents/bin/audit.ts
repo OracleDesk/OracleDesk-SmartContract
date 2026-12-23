@@ -598,7 +598,6 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const parsedEvents = eventSource?.startsWith("file:") ? parseEventLog(eventSource.slice(5)) : undefined;
   const eventReconciliation = parsedEvents
     ? reconcileDecodedEvents(parsedEvents.events, entries, parsedEvents.transactionCalls)
     : undefined;
@@ -618,7 +617,7 @@ async function main(): Promise<void> {
     /hash mismatch|CID multihash does not match|unsupported or invalid trace schema/i.test(entry.deviationReason ?? ""),
   );
   const reconciliationFailure = Boolean(eventReconciliation?.results.some((result) => result.status !== "ok"));
-  const incomplete = !eventReconciliation ||
+  const incomplete = !eventReconciliation || Boolean(eventSourceGap) ||
     eventReconciliation.unattributedEventIds.length > 0 ||
     entries.some((entry) => entry.verdict === "unverifiable");
   const exitCode: 0 | 2 | 3 | 4 = integrityFailure ? 2 : reconciliationFailure ? 3 : incomplete ? 4 : 0;
@@ -627,6 +626,7 @@ async function main(): Promise<void> {
     traces: entries.map((entry) => ({ traceId: entry.traceId, hash: entry.traceContent.hash, verdict: entry.verdict })),
     reconciliation: eventReconciliation?.results,
     unattributedEventIds: eventReconciliation?.unattributedEventIds,
+    eventSourceGap,
   });
   const report: AuditReport = {
     version: 1,

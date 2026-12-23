@@ -210,6 +210,8 @@ type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   market_trace_at: DynamicContractMethod;
   commit_manifest: (args: { agent: string; hash: Buffer; uri: string }, options?: MethodOptions) => Promise<AssembledCall<number>>;
   publish_trace_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
+  publish_trace_signed_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; signing_key: Buffer; signature: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
+  publish_chained_trace_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
   publish_chained_trace_signed_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; signing_key: Buffer; signature: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
 };
 
@@ -1752,7 +1754,9 @@ export class StellarAdapter {
     action: TraceActionType | string;
     trace_hash: Buffer;
     ipfs_cid: string;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    if (args.expected_manifest !== undefined) return this.publishTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_manifest: args.expected_manifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1814,7 +1818,9 @@ export class StellarAdapter {
     ipfs_cid: string;
     signing_key: Buffer;
     signature: Buffer;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    if (args.expected_manifest !== undefined) return this.publishTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, signing_key: args.signing_key, signature: args.signature, expected_manifest: args.expected_manifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1835,7 +1841,9 @@ export class StellarAdapter {
     ipfs_cid: string;
     expected_seq: bigint;
     prev_trace_hash: Buffer;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    if (args.expected_manifest !== undefined) return this.publishChainedTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, expected_manifest: args.expected_manifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1859,6 +1867,18 @@ export class StellarAdapter {
       "reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_trace_with_manifest", call,
       (client, options) => client.publish_trace_with_manifest(call, options) as never,
     );
+  }
+
+  async publishTraceSignedWithManifest(args: { agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer; ipfs_cid: string; signing_key: Buffer; signature: Buffer; expected_manifest: number }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>("reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_trace_signed_with_manifest", call, (client, options) => client.publish_trace_signed_with_manifest(call, options) as never);
+  }
+
+  async publishChainedTraceWithManifest(args: { agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer; ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; expected_manifest: number }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>("reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_chained_trace_with_manifest", call, (client, options) => client.publish_chained_trace_with_manifest(call, options) as never);
   }
 
   async publishChainedTraceSignedWithManifest(args: {
@@ -1885,7 +1905,9 @@ export class StellarAdapter {
     prev_trace_hash: Buffer;
     signing_key: Buffer;
     signature: Buffer;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    if (args.expected_manifest !== undefined) return this.publishChainedTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, signing_key: args.signing_key, signature: args.signature, expected_manifest: args.expected_manifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
