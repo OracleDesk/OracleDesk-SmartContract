@@ -32,7 +32,13 @@ export const DECISION_CONFIG_ALLOWLIST = [
   "risk",
   "sizing",
   "fairValue",
+  "fee",
+  "trading",
+  "maker",
   "inventory",
+  "arb",
+  "watcher",
+  "restore",
   "execution",
 ] as const;
 

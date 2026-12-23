@@ -1,19 +1,7 @@
 #!/usr/bin/env bash
-# Move an existing testnet deployment's admin role to the governance timelock
-# (#63, docs/adr/0008-governance-timelock.md) using the two-step admin transfer
-# from #62 (docs/adr/0007-two-step-admin-transfer.md).
-#
-# For each of market-core, resolver, treasury and reasoning-registry:
-#   1. the current admin proposes the timelock as the new admin;
-#   2. the timelock's `accept_admin` call is scheduled through the timelock and
-#      must be executed after the delay (the timelock cannot be a CLI source
-#      account, and its auth must be anchored contract-to-contract).
-# The script is idempotent: a contract already governed by the timelock is
-# skipped. The pending proposal expires after seven days, so execute the
-# scheduled accept within that window (the timelock delay is smaller).
-#
-# After this, every admin action on those contracts must go through
-# timelock.schedule / timelock.execute.
+# Move an existing testnet deployment's admin role to the governance timelock.
+# Hash-based operation ids make reruns safe: the deterministic salt and id are
+# persisted in the deployment JSON before execution is attempted.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -24,12 +12,14 @@ OUT=${OUT:-deployments/$NETWORK.json}
 
 log() { printf '==> %s\n' "$*"; }
 json_get() { jq -r "$1 // empty" "$OUT"; }
+invoke() {
+  stellar contract invoke --id "$1" --source-account "$DEPLOYER_KEY" --network "$NETWORK" -- "${@:2}"
+}
 
 if [ ! -f "$OUT" ]; then
   echo "error: $OUT not found; run deploy-testnet.sh first" >&2
   exit 1
 fi
-
 TIMELOCK=$(json_get .contracts.timelock)
 if [ -z "$TIMELOCK" ]; then
   echo "error: no timelock in $OUT; deploy with USE_TIMELOCK=1 first" >&2
@@ -37,40 +27,63 @@ if [ -z "$TIMELOCK" ]; then
 fi
 log "timelock: $TIMELOCK"
 
-# Hand one contract's admin over to the timelock.
+persist_operation() {
+  local name=$1 op_id=$2 tmp
+  tmp=$(mktemp "${OUT}.XXXXXX")
+  jq --arg name "$name" --arg id "$op_id" '
+    .timelock_operations = (.timelock_operations // {}) |
+    .timelock_operations[$name] = $id
+  ' "$OUT" > "$tmp"
+  mv "$tmp" "$OUT"
+}
+
 hand_over() {
-  local name=$1 id=$2
-  if [ -z "$id" ]; then
-    log "$name: no address recorded, skipping"
-    return 0
+  local name=$1 id=$2 current salt call op_id state output
+  if [ -z "$id" ]; then log "$name: no address recorded, skipping"; return 0; fi
+  current=$(invoke "$id" admin)
+  if [ "$current" = "$TIMELOCK" ]; then log "$name: already governed by the timelock"; return 0; fi
+
+  # Do not restart the seven-day pending-admin window on every rerun.
+  local pending
+  pending=$(invoke "$id" pending_admin 2>/dev/null || true)
+  if ! printf '%s' "$pending" | grep -q "$TIMELOCK"; then
+    log "$name: proposing timelock as admin (current: $current)"
+    invoke "$id" propose_admin --new_admin "$TIMELOCK"
+  else
+    log "$name: timelock admin proposal already pending"
   fi
-  local current
-  current=$(stellar contract invoke --id "$id" --source-account "$DEPLOYER_KEY" \
-    --network "$NETWORK" -- admin)
-  if [ "$current" = "$TIMELOCK" ]; then
-    log "$name: already governed by the timelock"
-    return 0
+
+  op_id=$(jq -r --arg name "$name" '.timelock_operations[$name] // empty' "$OUT")
+  if [ -z "$op_id" ]; then
+    salt=$(printf '%s' "$NETWORK:$TIMELOCK:$name:$id:accept_admin:v1" | sha256sum | awk '{print $1}')
+    call=$(jq -cn --arg target "$id" '{target:$target,fn_name:"accept_admin",args:[]}')
+
+    # Compute first, then schedule with exactly the same content-addressed id.
+    op_id=$(invoke "$TIMELOCK" hash_operation --call "$call" --predecessor null --salt "0x$salt" | tail -n 1 | tr -d '"')
+    op_id=${op_id#0x}
+    state=$(invoke "$TIMELOCK" operation_state --id "0x$op_id" 2>/dev/null || true)
+    if [ -z "$state" ] || [ "$state" = "null" ]; then
+      invoke "$TIMELOCK" schedule_op --call "$call" --predecessor null --salt "0x$salt" >/dev/null
+    fi
+    persist_operation "$name" "$op_id"
   fi
-  log "$name: proposing timelock as admin (current: $current)"
-  stellar contract invoke --id "$id" --source-account "$DEPLOYER_KEY" \
-    --network "$NETWORK" -- propose_admin --new_admin "$TIMELOCK"
-  # `accept_admin` must be called *by* the timelock, and a contract cannot be a
-  # CLI source account. Route it through the timelock instead: schedule the
-  # call (no arguments) and execute it once the delay has elapsed. The
-  # timelock's own auth is anchored contract-to-contract when it invokes.
-  log "$name: scheduling accept_admin through the timelock"
-  local op
-  op=$(stellar contract invoke --id "$TIMELOCK" --source-account "$DEPLOYER_KEY" \
-    --network "$NETWORK" -- schedule \
-    --target "$id" --fn_name accept_admin --args '[]')
-  log "$name: scheduled operation $op; execute it after the timelock delay:"
-  log "  stellar contract invoke --id $TIMELOCK --network $NETWORK -- execute --id $op"
+
+  log "$name: content-addressed operation $op_id"
+  if output=$(invoke "$TIMELOCK" execute_op --id "0x$op_id" 2>&1); then
+    log "$name: admin handover executed"
+  elif printf '%s' "$output" | grep -q "OperationExpired"; then
+    log "$name: operation expired; recording permissionless expiry"
+    invoke "$TIMELOCK" expire_op --id "0x$op_id"
+  elif printf '%s' "$output" | grep -q "OperationNotReady"; then
+    log "$name: timelock delay has not elapsed; rerun this script later"
+  else
+    log "$name: execution not completed: $output"
+    log "  retry after checking the executor role and pending-admin expiry"
+  fi
 }
 
 hand_over market-core "$(json_get .contracts.market_core)"
 hand_over resolver "$(json_get .contracts.resolver)"
 hand_over treasury "$(json_get .contracts.treasury)"
 hand_over reasoning-registry "$(json_get .contracts.reasoning_registry)"
-
-log "done. Proposals are in; execute each scheduled accept_admin after the"
-log "timelock delay. Admin actions then go through $TIMELOCK."
+log "done. Re-run after each delay; operation ids are recorded in $OUT."

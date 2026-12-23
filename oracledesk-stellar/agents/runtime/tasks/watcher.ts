@@ -27,7 +27,7 @@ import { EventDecoder, type OracleDeskEvent } from "../../core/events/decode.js"
 import { Dispatcher, ProcessedLru, type EventHandler } from "../../core/events/dispatch.js";
 import { EventSubscriber, FileCheckpointStore, type EventsRpc } from "../../core/events/subscriber.js";
 import { combineVerdicts, type OutcomeSource, type OutcomeVerdict, type WatchedMarket } from "../../core/outcomes/index.js";
-import { buildTrace, type TraceStore } from "../../core/trace.js";
+import { buildRuntimeTrace, type TraceStore } from "../../core/trace.js";
 import { NotSubmittedError, type StellarAdapter } from "../../stellar/adapter.js";
 import { AbortedError, type Task, type TaskContext } from "../runtime.js";
 import { DeadlineMissedError } from "../scheduler.js";
@@ -356,9 +356,9 @@ export function createWatcher(d: WatcherDeps): Watcher {
         return;
       }
 
-      const trace = buildTrace({
+      const trace = buildRuntimeTrace({
         agent: "trader",
-        marketId: Number(marketId),
+        marketId: String(marketId),
         action: "other:dispute",
         reasoning:
           `Disputing proposal ${t.outcome} on market ${marketId}: independent sources (${sources.join(", ")}) conclude ${verdict.outcome} ` +
@@ -371,7 +371,7 @@ export function createWatcher(d: WatcherDeps): Watcher {
           bond: t.disputeBond,
           protectedValue: decision.protectedValue,
         },
-      });
+      }, d.traceChain?.manifest);
       const { cid } = await d.traceStore.put(trace.hash, trace.json);
       if (live) {
         recordPendingTrace(ctx, { agent: d.adapter.agent, marketId, action: "other:dispute", traceHash: trace.hash, cid });

@@ -476,14 +476,16 @@ export function inventoryDeps(t: Tunables, adapter: StellarAdapter, deployments:
     traceStore: new LocalTraceStore(t.traceStoreDir),
     traceChain: traceChainFor(t),
     treasury: deployments.contracts.treasury,
+    contracts: { marketCore: deployments.contracts.market_core, treasury: deployments.contracts.treasury },
     candidates: async () => {
       const count = await adapter.marketCount();
+      const ledgerSequence = await adapter.latestLedgerSequence();
       const out: InventoryCandidate[] = [];
       for (let id = 0n; id < count; id++) {
         const m = await adapter.getMarket(id);
         if (!m || m.status !== "Open" || m.creator !== deployments.contracts.treasury) continue;
         const [position, value] = await Promise.all([adapter.treasuryPosition(id), adapter.marketValuation(id)]);
-        out.push({ marketId: id, closeTime: m.closeTime, pool: { reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps }, position, lpOwned: true, costBasis: value.cost_basis });
+        out.push({ marketId: id, closeTime: m.closeTime, ledgerSequence, pool: { reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps }, position, lpOwned: true, costBasis: value.cost_basis });
       }
       return out;
     },

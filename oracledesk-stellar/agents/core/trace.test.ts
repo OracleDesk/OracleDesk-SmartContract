@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   buildTrace,
   buildTraceV3,
+  buildRuntimeTrace,
   canonicalize,
   commitmentFor,
   decisionHash,
@@ -282,4 +283,21 @@ test("buildTraceV3 binds a positive registry manifest version and hash", () => {
     manifest: { version: 0, hash: "ab".repeat(32) },
     timestamp: 1,
   }), /manifest/);
+});
+
+test("runtime trace builder switches to v3 when a manifest is committed", () => {
+  const input = {
+    agent: "trader" as const,
+    marketId: "7",
+    action: "skip" as const,
+    reasoning: "no trade passed risk limits",
+    inputs: { reason: "risk limit" },
+    timestamp: 123,
+  };
+  const legacy = buildRuntimeTrace(input);
+  assert.equal(legacy.trace.schemaVersion, 2);
+  const manifest = { version: 4, hash: "ab".repeat(32) };
+  const committed = buildRuntimeTrace(input, manifest);
+  assert.equal(committed.trace.schemaVersion, 3);
+  assert.deepEqual(committed.trace.manifest, manifest);
 });

@@ -46,6 +46,8 @@ export interface TraceChainConfig {
   mode: TraceChainMode;
   signer?: TraceSigner;
   batch?: number;
+  /** #347: engine identity committed in the reasoning registry. */
+  manifest?: { version: number; hash: string };
   /** #482: legacy-path publish isolation knobs (max attempts, backoff). */
   publish?: PublishOptions;
 }

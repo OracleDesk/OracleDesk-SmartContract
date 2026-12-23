@@ -18,6 +18,7 @@
 
 import "dotenv/config";
 import { createHash } from "node:crypto";
+import { Keypair } from "@stellar/stellar-sdk";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -33,6 +34,7 @@ export interface AuditTraceRecord {
   ipfsCid: string;
   traceHash: string;
   verdict?: { tag: string };
+  manifest?: { version: number; hash: string };
 }
 export interface AuditTraceRepository {
   get(traceId: string): Promise<AuditTraceRecord | undefined>;
@@ -78,6 +80,9 @@ export interface AuditReport {
   market?: string;
   entries: AuditEntry[];
   reconciliation?: ReturnType<typeof reconcileDecodedEvents>;
+  exitCode: 0 | 2 | 3 | 4;
+  signer?: string;
+  signature?: string;
   summary: {
     totalTraces: number;
     matchedCount: number;
@@ -125,7 +130,9 @@ export async function loadTraceRepository(): Promise<AuditTraceRepository> {
         return undefined;
       }
       const metadata = await adapter.traceMetadata(id);
-      return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash, verdict: metadata.verdict };
+      const manifest = await adapter.traceManifest(id);
+      return { traceId, ipfsCid: metadata.cid, traceHash: metadata.traceHash, verdict: metadata.verdict,
+        ...(manifest ? { manifest: { version: manifest.version, hash: manifest.hash } } : {}) };
     },
     async listMarket(marketId: string): Promise<string[]> {
       const id = BigInt(marketId);
@@ -335,7 +342,13 @@ async function auditTrace(
       typeof traceData.timestamp === "number" &&
       traceData.inputs !== null &&
       typeof traceData.inputs === "object" &&
-      (schemaVersion !== "v3" || (traceData.manifest !== null && typeof traceData.manifest === "object" && Number.isSafeInteger(traceData.manifest.version) && traceData.manifest.version >= 1 && typeof traceData.manifest.hash === "string" && /^[0-9a-f]{64}$/i.test(traceData.manifest.hash)));
+      (schemaVersion !== "v3" || (
+        traceData.manifest !== null && typeof traceData.manifest === "object" &&
+        Number.isSafeInteger(traceData.manifest.version) && traceData.manifest.version >= 1 &&
+        typeof traceData.manifest.hash === "string" && /^[0-9a-f]{64}$/i.test(traceData.manifest.hash) &&
+        record.manifest !== undefined && record.manifest.version === traceData.manifest.version &&
+        record.manifest.hash.toLowerCase().replace(/^0x/, "") === traceData.manifest.hash.toLowerCase().replace(/^0x/, "")
+      ));
     if (!validEnvelope) {
       return {
         traceId,
@@ -411,8 +424,20 @@ function parseEventLog(path: string): OracleDeskEvent[] {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args[0] === "verify-report") {
+    const path = args[1];
+    if (!path) throw new Error("verify-report requires a report JSON path");
+    const report = JSON.parse(readFileSync(path, "utf8")) as AuditReport;
+    if (!report.signer || !report.signature) { console.error("report is unsigned"); process.exitCode = 4; return; }
+    const { signer, signature, ...payload } = report;
+    const valid = Keypair.fromPublicKey(signer).verify(Buffer.from(canonicalize(payload), "utf8"), Buffer.from(signature, "base64"));
+    if (!valid) { console.error("report signature invalid"); process.exitCode = 2; return; }
+    console.log("report signature valid");
+    process.exitCode = 0;
+    return;
+  }
   if (args.length < 2) {
-    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent>) [--events file:<decoded-jsonl>]");
+    console.error("Usage: audit.ts (trace <traceId> | market <marketId> | chain <agent> | verify-report <file>) [--events file:<decoded-jsonl>]");
     process.exit(1);
   }
 
@@ -445,26 +470,57 @@ async function main(): Promise<void> {
   const eventReconciliation = eventSource?.startsWith("file:")
     ? reconcileDecodedEvents(parseEventLog(eventSource.slice(5)), entries)
     : undefined;
+  if (eventReconciliation) {
+    for (const result of eventReconciliation.results) {
+      if (!result.traceId) continue;
+      const entry = entries.find((candidate) => candidate.traceId === result.traceId);
+      if (!entry) continue;
+      entry.verdict = result.status === "ok" ? "match"
+        : result.status === "trace_without_action" ? "deviation"
+        : result.status === "mismatch" || result.status === "order_violation" ? "mismatch"
+        : "unverifiable";
+      if (result.reason) entry.deviationReason = result.reason;
+    }
+  }
+  const integrityFailure = entries.some((entry) =>
+    /hash mismatch|CID multihash does not match|unsupported or invalid trace schema/i.test(entry.deviationReason ?? ""),
+  );
+  const reconciliationFailure = Boolean(eventReconciliation?.results.some((result) => result.status !== "ok"));
+  const incomplete = !eventReconciliation ||
+    eventReconciliation.unattributedEventIds.length > 0 ||
+    entries.some((entry) => entry.verdict === "unverifiable");
+  const exitCode: 0 | 2 | 3 | 4 = integrityFailure ? 2 : reconciliationFailure ? 3 : incomplete ? 4 : 0;
+  const reportSeed = JSON.stringify({
+    command, target,
+    traces: entries.map((entry) => ({ traceId: entry.traceId, hash: entry.traceContent.hash, verdict: entry.verdict })),
+    reconciliation: eventReconciliation?.results,
+    unattributedEventIds: eventReconciliation?.unattributedEventIds,
+  });
   const report: AuditReport = {
     version: 1,
-    reportId: createHash("sha256")
-      .update(`${Date.now()}:${target}`)
-      .digest("hex")
-      .slice(0, 16),
+    reportId: createHash("sha256").update(reportSeed).digest("hex").slice(0, 16),
     generatedAt: Date.now(),
     agent: process.env.AGENT_ADDRESS ?? "unknown",
     market: command === "market" ? target : undefined,
     entries,
     ...(eventReconciliation ? { reconciliation: eventReconciliation } : {}),
+    exitCode,
     summary: {
       totalTraces: entries.length,
-      matchedCount: entries.filter((e) => e.verdict === "match").length,
-      deviationCount: entries.filter((e) => e.verdict === "deviation").length,
-      mismatchCount: entries.filter((e) => e.verdict === "mismatch").length,
-      unverifiableCount: entries.filter((e) => e.verdict === "unverifiable")
-        .length,
+      matchedCount: entries.filter((entry) => entry.verdict === "match").length,
+      deviationCount: entries.filter((entry) => entry.verdict === "deviation").length,
+      mismatchCount: entries.filter((entry) => entry.verdict === "mismatch").length,
+      unverifiableCount: entries.filter((entry) => entry.verdict === "unverifiable").length,
     },
   };
+
+  const signingSecret = process.env.AUDIT_REPORT_SIGNING_SECRET;
+  if (signingSecret) {
+    const keypair = Keypair.fromSecret(signingSecret);
+    const unsigned = canonicalize(report);
+    report.signer = keypair.publicKey();
+    report.signature = keypair.sign(Buffer.from(unsigned, "utf8")).toString("base64");
+  }
 
   const outputPath = `audit-report-${report.reportId}.json`;
   writeFileSync(outputPath, JSON.stringify(report, null, 2));
@@ -479,6 +535,7 @@ async function main(): Promise<void> {
   console.log(`  Mismatch:    ${report.summary.mismatchCount}`);
   console.log(`  Unverifiable: ${report.summary.unverifiableCount}`);
   console.log(`\nReport saved to: ${outputPath}`);
+  process.exitCode = exitCode;
 }
 
 // Run only as a CLI, so tests can import the helpers.

@@ -31,3 +31,15 @@ test("manifest hash changes when decision identity changes", () => {
 test("manifest rejects malformed source identity", () => {
   assert.throws(() => buildAgentManifest({ ...base, strategy: { ...base.strategy, gitCommit: "latest" } }), /git commit/);
 });
+
+test("manifest allow-list captures the runtime decision sections", () => {
+  const input = {
+    strategy: base.strategy,
+    config: { trading: { minEdgeBps: 125 }, maker: { confidenceThresholdBps: 7000 }, fee: { maxDailyFees: { trade: "1000" } } },
+    nodeVersion: base.nodeVersion,
+    lockfile: base.lockfile,
+  };
+  const original = buildAgentManifest(input);
+  const changed = buildAgentManifest({ ...input, config: { ...input.config, trading: { minEdgeBps: 126 } } });
+  assert.notEqual(manifestHash(original).toString("hex"), manifestHash(changed).toString("hex"));
+});

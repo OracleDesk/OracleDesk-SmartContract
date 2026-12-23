@@ -348,12 +348,17 @@ export type ReasoningTraceV3 = ReasoningTraceV2 extends infer T
     : never
   : never;
 
-type TraceV3Input = ReasoningTraceV2 extends infer T
+export type RuntimeTraceInput = ReasoningTraceV2 extends infer T
   ? T extends { schemaVersion: 2 }
     ? Omit<T, "schemaVersion" | "timestamp"> & {
         timestamp?: number;
-        manifest: { version: number; hash: string };
       }
+    : never
+  : never;
+
+export type TraceV3Input = RuntimeTraceInput extends infer T
+  ? T extends object
+    ? T & { manifest: { version: number; hash: string } }
     : never
   : never;
 
@@ -437,6 +442,15 @@ export function buildTraceV3(input: TraceV3Input): BuiltTraceV3 {
  * directory); a real deployment swaps in an IPFS-pinning implementation of
  * this same interface without touching any calling code.
  */
+
+/** Runtime trace builder: v3 is mandatory once a manifest is committed. */
+export function buildRuntimeTrace(
+  input: RuntimeTraceInput,
+  manifest?: { version: number; hash: string },
+): BuiltTraceV2 | BuiltTraceV3 {
+  return manifest ? buildTraceV3({ ...input, manifest }) : buildTraceV2(input);
+}
+
 export interface TraceStore {
   put(hash: string, json: string): Promise<{ cid: string }>;
 }

@@ -115,7 +115,8 @@ pub enum DataKey {
     DefaultDelay,
     Delay(Address, Symbol),
     NextId,
-    Op(u64),\n    OpById(BytesN<32>),
+    Op(u64),
+    OpById(BytesN<32>),
     EmergencyRule(Address, Symbol),
     EmergencyUse(Address, Symbol),
     EmergencyRuleCount,
@@ -173,7 +174,11 @@ pub enum Error {
     InvalidRoles = 5021,
     NoPendingRecovery = 5022,
     RecoveryNotReady = 5023,
-    InvalidArgs = 5024,\n    OperationExists = 5025,\n    PredecessorNotDone = 5026,\n    BatchTooLarge = 5027,\n    CallTooLarge = 5028,
+    InvalidArgs = 5024,
+    OperationExists = 5025,
+    PredecessorNotDone = 5026,
+    BatchTooLarge = 5027,
+    CallTooLarge = 5028,
 }
 
 #[contractevent]
@@ -1213,13 +1218,13 @@ impl Timelock {
     fn hash_operation_inner(env: &Env, call: &Call, predecessor: &Option<BytesN<32>>, salt: &BytesN<32>, portable: bool) -> BytesN<32> {
         let mut preimage = Bytes::from_slice(env, OP_DOMAIN);
         if !portable {
-            preimage.append(&env.ledger().network_id().into_bytes());
+            preimage.append(&env.ledger().network_id().into());
             preimage.append(&env.current_contract_address().to_xdr(env));
         }
         preimage.append(&call.clone().to_xdr(env));
         preimage.append(&predecessor.clone().to_xdr(env));
         preimage.append(&salt.clone().to_xdr(env));
-        env.crypto().sha256(&preimage).to_bytes()
+        env.crypto().sha256(&preimage).into()
     }
     fn hash_calls_inner(env: &Env, calls: &Vec<Call>, predecessor: &Option<BytesN<32>>, salt: &BytesN<32>, portable: bool) -> BytesN<32> {
         let mut preimage = Bytes::from_slice(env, BATCH_DOMAIN);
@@ -1246,7 +1251,8 @@ impl Timelock {
         let id = if batch {
             Self::hash_calls_inner(&env, &calls, &predecessor, &salt, false)
         } else {
-            Self::hash_operation_inner(&env, &calls.get(0).ok_or(Error::InvalidArgs)?, &predecessor, &salt, false)
+            let call = calls.get(0).ok_or(Error::InvalidArgs)?;
+            Self::hash_operation_inner(&env, &call, &predecessor, &salt, false)
         };
         let key = DataKey::OpById(id.clone());
         if env.storage().persistent().has(&key) { return Err(Error::OperationExists); }

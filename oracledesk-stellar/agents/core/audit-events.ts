@@ -60,7 +60,7 @@ export function reconcileDecodedEvents(
   for (const auth of authorized) {
     if (auth.kind !== "TradeAuthorized") continue;
     const trade = trades.find((candidate) =>
-      candidate.kind === "Trade" && candidate.txHash === auth.txHash && candidate.marketId === auth.marketId,
+      candidate.kind === "Trade" && !usedTradeIds.has(candidate.id) && candidate.txHash === auth.txHash && candidate.marketId === auth.marketId,
     );
     if (!trade || trade.kind !== "Trade") {
       actions.push({

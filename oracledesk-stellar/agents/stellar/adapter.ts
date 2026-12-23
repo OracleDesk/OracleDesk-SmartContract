@@ -179,6 +179,23 @@ type TypedResolverClient = ResolverBindingClient & {
   evidence_count: DynamicContractMethod;
   evidence_at: DynamicContractMethod;
 };
+
+function normalizeManifestRead(raw: unknown): { version: number; hash: string; uri: string } | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw !== "object") throw new Error("registry returned a malformed manifest record");
+  let value = raw as { version?: unknown; hash?: unknown; uri?: unknown; tag?: unknown; values?: unknown };
+  if (value.tag === "None") return undefined;
+  if (value.tag === "Some" && Array.isArray(value.values)) value = value.values[0] as typeof value;
+  if (!value || typeof value !== "object") throw new Error("registry returned a malformed manifest option");
+  const version = Number(value.version);
+  const hash = value.hash instanceof Uint8Array ? Buffer.from(value.hash).toString("hex")
+    : typeof value.hash === "string" ? value.hash.replace(/^0x/, "").toLowerCase() : "";
+  if (!Number.isSafeInteger(version) || version < 1 || !/^[0-9a-f]{64}$/.test(hash) || typeof value.uri !== "string") {
+    throw new Error("registry returned an invalid manifest record");
+  }
+  return { version, hash, uri: value.uri };
+}
+
 type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   publish_decision_trace: DynamicContractMethod;
   // Runtime additions not yet present in the committed generated bindings.
@@ -191,6 +208,7 @@ type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   trace_verdict: DynamicContractMethod;
   market_trace_count: DynamicContractMethod;
   market_trace_at: DynamicContractMethod;
+  commit_manifest: (args: { agent: string; hash: Buffer; uri: string }, options?: MethodOptions) => Promise<AssembledCall<number>>;
 };
 
 /**
@@ -1507,6 +1525,11 @@ export class StellarAdapter {
    * Simulates `contractId.method(args)` and returns the decoded result.
    * Read-only: used for contracts without generated bindings (Reflector, SAC).
    */
+  /** Latest ledger sequence used to anchor strategy observations. */
+  async latestLedgerSequence(): Promise<number> {
+    return (await this.rpcServer().getLatestLedger()).sequence;
+  }
+
   async simulateRead(contractId: string, method: string, args: xdr.ScVal[]): Promise<unknown> {
     const source = new Account(this.agent, "0");
     const tx = new TransactionBuilder(source, { fee: "100", networkPassphrase: this.opts.networkPassphrase })
@@ -1604,6 +1627,35 @@ export class StellarAdapter {
       out.push({ signer: e.signer, outcome: e.outcome.tag, traceId: BigInt(e.trace_id), traceHash: Buffer.from(e.trace_hash).toString("hex") });
     }
     return out;
+  }
+
+
+  /** Current engine manifest commitment for an agent (#347). */
+  async manifestHead(agent: string): Promise<{ version: number; hash: string; uri: string } | undefined> {
+    const raw = await this.simulateRead(this.opts.deployments.contracts.reasoning_registry, "manifest_head", [new Address(agent).toScVal()]);
+    return normalizeManifestRead(raw);
+  }
+
+  /** Manifest commitment active when a trace was published (#347). */
+  async traceManifest(traceId: bigint): Promise<{ version: number; hash: string; uri: string } | undefined> {
+    const raw = await this.simulateRead(
+      this.opts.deployments.contracts.reasoning_registry,
+      "trace_manifest",
+      [xdr.ScVal.scvU64(xdr.Uint64.fromString(traceId.toString()))],
+    );
+    return normalizeManifestRead(raw);
+  }
+
+  /** Commit the uploaded manifest digest using the agent's own auth. */
+  async commitManifest(agent: string, hash: Buffer, uri: string): Promise<AdapterResult<number>> {
+    const args = { agent, hash, uri };
+    return this.run<TypedReasoningRegistryClient, number>(
+      "reasoning_registry",
+      "@oracledesk/bindings-reasoning-registry",
+      "commit_manifest",
+      args,
+      (client, options) => client.commit_manifest(args, options),
+    );
   }
 
   /** The IPFS CID a registry trace was published with. */

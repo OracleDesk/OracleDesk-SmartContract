@@ -104,6 +104,7 @@ export function decodeTraceEnvelope(
 export async function verifyTraceResponse(
   response: Response,
   onChainTraceHash: string,
+  manifestRecord?: TraceManifestReference,
 ): Promise<{ verified: boolean; bytes: Uint8Array; trace: any }> {
   const bytes = new Uint8Array(await response.arrayBuffer());
 
@@ -116,6 +117,9 @@ export async function verifyTraceResponse(
   // Parse content
   const text = new TextDecoder("utf-8").decode(bytes);
   const trace = JSON.parse(text);
+  if (trace?.schemaVersion === 3 && !verifyManifestBinding(trace, manifestRecord)) {
+    throw new Error("Trace manifest does not match the reasoning-registry commitment");
+  }
 
   return { verified, bytes, trace };
 }
