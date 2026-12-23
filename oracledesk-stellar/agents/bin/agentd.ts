@@ -376,8 +376,8 @@ function defaultFactories(
       scope.treasury ??= cfg.deployments.contracts.treasury;
       const adapter = buildAdapter(cfg, sendGuard, scoped);
       claimAgent(cfg, "TRADER");
-      await manifestReady(cfg, adapter);
-      return lane(arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
+      await traceChainReady(cfg, adapter);
+      return lane(arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), traceChain: traceChainFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
         intervalMs: intEnv(env, "ARB_INTERVAL_MS", 60_000),
       }), cfg.agentAddress);
     },
