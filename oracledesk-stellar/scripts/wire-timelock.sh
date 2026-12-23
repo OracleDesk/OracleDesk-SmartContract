@@ -8,12 +8,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 NETWORK=${NETWORK:-testnet}
 IDENTITY_PREFIX=${IDENTITY_PREFIX:-oracledesk}
 DEPLOYER_KEY=${DEPLOYER_KEY:-${IDENTITY_PREFIX}-deployer}
+EXECUTOR_KEY=${EXECUTOR_KEY:-$DEPLOYER_KEY}
 OUT=${OUT:-deployments/$NETWORK.json}
 
 log() { printf '==> %s\n' "$*"; }
 json_get() { jq -r "$1 // empty" "$OUT"; }
 invoke() {
   stellar contract invoke --id "$1" --source-account "$DEPLOYER_KEY" --network "$NETWORK" -- "${@:2}"
+}
+invoke_executor() {
+  stellar contract invoke --id "$1" --source-account "$EXECUTOR_KEY" --network "$NETWORK" -- "${@:2}"
 }
 
 if [ ! -f "$OUT" ]; then
@@ -68,8 +72,8 @@ hand_over() {
     persist_operation "$name" "$op_id"
   fi
 
-  log "$name: content-addressed operation $op_id"
-  if output=$(invoke "$TIMELOCK" execute_op --id "0x$op_id" 2>&1); then
+  log "$name: content-addressed operation $op_id (executor: $EXECUTOR_KEY)"
+  if output=$(invoke_executor "$TIMELOCK" execute_op --id "0x$op_id" 2>&1); then
     log "$name: admin handover executed"
   elif printf '%s' "$output" | grep -q "OperationExpired"; then
     log "$name: operation expired; recording permissionless expiry"
