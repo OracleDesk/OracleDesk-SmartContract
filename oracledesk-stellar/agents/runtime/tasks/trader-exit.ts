@@ -27,7 +27,7 @@ import {
   type Outcome,
 } from "../../core/exit.js";
 import type { PoolView, SizingParams } from "../../core/sizing.js";
-import { buildTrace, type TraceStore } from "../../core/trace.js";
+import { buildRuntimeTrace, type TraceStore } from "../../core/trace.js";
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { TaskContext } from "../runtime.js";
 import { recordPendingTrace } from "./traces.js";
@@ -200,9 +200,9 @@ export async function exitPass(deps: ExitDeps, ctx: TaskContext): Promise<Set<nu
           continue;
         }
         const s = sizing.sized;
-        const built = buildTrace({
+        const built = buildRuntimeTrace({
           agent: "trader",
-          marketId,
+          marketId: String(marketId),
           action: "sell",
           reasoning: `exit ${decision.reason}: sell ${s.sharesIn} ${outcome} shares for ${s.collateralOut} stroops` +
             (s.clamped ? " (clamped by the treasury impact limit)" : ""),
@@ -212,7 +212,7 @@ export async function exitPass(deps: ExitDeps, ctx: TaskContext): Promise<Set<nu
             sizing: s,
             policy,
           },
-        });
+        }, deps.traceChain?.manifest);
         const { cid } = await deps.traceStore.put(built.hash, built.json);
         const key = `sell:${marketId}:${built.hash}`;
         if (live) {

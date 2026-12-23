@@ -1,0 +1,12 @@
+{
+  "schema": "oracledesk.agent-manifest.golden.v1",
+  "input": {
+    "strategy": {"name": "market-maker", "version": "1.2.0", "gitCommit": "0123456789abcdef0123456789abcdef01234567"},
+    "model": null,
+    "promptTemplate": null,
+    "config": {"tunables": {"maxExposureBps": 500, "maxOrderStroops": "1000", "signingSecret": "never-commit"}, "rpcUrl": "https://private.example", "unrelated": true},
+    "nodeVersion": "v22.12.0",
+    "lockfile": "{\"lockfileVersion\":3}"
+  },
+  "manifestHash": "391286b2aa6ae96616b57be6963dfad3165880f099651416293b3e253d6c9f48"
+}

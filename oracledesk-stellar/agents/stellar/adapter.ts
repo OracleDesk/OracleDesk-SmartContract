@@ -169,19 +169,62 @@ type DynamicContractMethod = (
 ) => Promise<AssembledCall>;
 
 type TypedMarketCoreClient = MarketCoreBindingClient;
-type TypedResolverClient = ResolverBindingClient;
 type TypedTreasuryClient = TreasuryBindingClient & {
   agent_buy_traced: DynamicContractMethod;
   agent_sell_traced: DynamicContractMethod;
+  exit_floor: DynamicContractMethod;
+  market_valuation: DynamicContractMethod;
+  get_price_policy: DynamicContractMethod;
+  open_market_count: DynamicContractMethod;
+  open_market_at: DynamicContractMethod;
 };
+type TypedResolverClient = ResolverBindingClient & {
+  evidence_count: DynamicContractMethod;
+  evidence_at: DynamicContractMethod;
+};
+
+function normalizeManifestRead(raw: unknown): { version: number; hash: string; uri: string } | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw !== "object") throw new Error("registry returned a malformed manifest record");
+  let value = raw as { version?: unknown; hash?: unknown; uri?: unknown; tag?: unknown; values?: unknown };
+  if (value.tag === "None") return undefined;
+  if (value.tag === "Some" && Array.isArray(value.values)) value = value.values[0] as typeof value;
+  if (!value || typeof value !== "object") throw new Error("registry returned a malformed manifest option");
+  const version = Number(value.version);
+  const hash = value.hash instanceof Uint8Array ? Buffer.from(value.hash).toString("hex")
+    : typeof value.hash === "string" ? value.hash.replace(/^0x/, "").toLowerCase() : "";
+  if (!Number.isSafeInteger(version) || version < 1 || !/^[0-9a-f]{64}$/.test(hash) || typeof value.uri !== "string") {
+    throw new Error("registry returned an invalid manifest record");
+  }
+  return { version, hash, uri: value.uri };
+}
+
 type TypedReasoningRegistryClient = ReasoningRegistryBindingClient & {
   publish_decision_trace: DynamicContractMethod;
-  // #325: added after the committed bindings were generated; called through
-  // the same dynamic client path as publish_decision_trace.
+  publish_decision_trace_with_manifest: DynamicContractMethod;
+  publish_chained_decision_trace_with_manifest: DynamicContractMethod;
+  // Runtime additions not yet present in the committed generated bindings.
   report_unavailable: DynamicContractMethod;
   clear_unavailable: DynamicContractMethod;
   set_availability_reporter: DynamicContractMethod;
   availability_reporter: DynamicContractMethod;
+  get_trace: DynamicContractMethod;
+  trace_count: DynamicContractMethod;
+  trace_verdict: DynamicContractMethod;
+  trace_manifest: DynamicContractMethod;
+  market_trace_count: DynamicContractMethod;
+  market_trace_at: DynamicContractMethod;
+  agent_trace_count: DynamicContractMethod;
+  agent_trace_at: DynamicContractMethod;
+  agent_batch_count: DynamicContractMethod;
+  agent_batch_at: DynamicContractMethod;
+  get_batch: DynamicContractMethod;
+  verify_trace_inclusion: DynamicContractMethod;
+  commit_manifest: (args: { agent: string; hash: Buffer; uri: string }, options?: MethodOptions) => Promise<AssembledCall<number>>;
+  publish_trace_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
+  publish_trace_signed_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; signing_key: Buffer; signature: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
+  publish_chained_trace_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
+  publish_chained_trace_signed_with_manifest: (args: { agent: string; market_id: bigint; action: TraceActionType; trace_hash: Buffer; ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; signing_key: Buffer; signature: Buffer; expected_manifest: number }, options?: MethodOptions) => Promise<AssembledCall<bigint>>;
 };
 
 /**
@@ -316,6 +359,13 @@ export class StellarAdapter {
   private readonly restoreBudget: RestoreBudget;
   /** Last non-restore resource fee per contract method, for inline rent estimates. */
   private readonly restoreBaselines = new Map<string, bigint>();
+  private manifestVersion?: number;
+
+  /** Bind subsequent trace publications to the manifest verified at startup. */
+  setManifestVersion(version: number): void {
+    if (!Number.isSafeInteger(version) || version < 1) throw new RangeError("manifest version must be a positive safe integer");
+    this.manifestVersion = version;
+  }
 
   constructor(private readonly opts: StellarAdapterOptions) {
     this.restoreBudget = new RestoreBudget(
@@ -1005,7 +1055,7 @@ export class StellarAdapter {
 
   /** Effective exit floor for `marketId`, in bps. */
   async exitFloor(marketId: bigint): Promise<bigint> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
     const { result } = await client.exit_floor({ market_id: marketId });
     return BigInt(result);
   }
@@ -1019,7 +1069,7 @@ export class StellarAdapter {
     outcome: { tag: "Yes" | "No"; values: void };
     collateral_out: bigint;
   }): Promise<bigint> {
-    const client = await this.client<any>("market_core", "@oracledesk/bindings-market-core");
+    const client = await this.client<TypedMarketCoreClient>("market_core", "@oracledesk/bindings-market-core");
     const { result } = await client.quote_sell(args);
     return BigInt(unwrapContractResult("quote_sell", result) as bigint);
   }
@@ -1086,7 +1136,7 @@ export class StellarAdapter {
 
   /** The resolver's `trade_status` for `marketId` (#273): what the treasury's pre-buy check reads. */
   async tradeStatus(marketId: bigint): Promise<TradeStatusRead> {
-    const client = await this.client<any>("resolver", "@oracledesk/bindings-resolver");
+    const client = await this.client<TypedResolverClient>("resolver", "@oracledesk/bindings-resolver");
     const r = unwrapContractResult("trade_status", (await client.trade_status({ market_id: marketId })).result) as {
       spec: { tag: TradeStatusRead["spec"] };
       state: { tag: string };
@@ -1273,8 +1323,8 @@ export class StellarAdapter {
   }
 
   async marketValuation(marketId: bigint): Promise<{ cost_basis: bigint; floor_value: bigint; spot_value: bigint; at_risk: bigint }> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
-    const v = unwrapContractResult("market_valuation", (await client.market_valuation({ market_id: marketId })).result) as any;
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
+    const v = unwrapContractResult("market_valuation", (await client.market_valuation({ market_id: marketId })).result) as unknown as { cost_basis: bigint; floor_value: bigint; spot_value: bigint; at_risk: bigint };
     return { cost_basis: BigInt(v.cost_basis), floor_value: BigInt(v.floor_value), spot_value: BigInt(v.spot_value), at_risk: BigInt(v.at_risk) };
   }
 
@@ -1298,7 +1348,7 @@ export class StellarAdapter {
     maxImpactBps: bigint;
     maxSlippageBps: bigint;
   }> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
     const p = (await client.get_price_policy()).result as {
       max_buy_price_bps: number | bigint;
       min_sell_price_bps: number | bigint;
@@ -1319,7 +1369,7 @@ export class StellarAdapter {
    * out of `tradableMarkets` for being close to `close_time`.
    */
   async openMarkets(): Promise<bigint[]> {
-    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const client = await this.client<TypedTreasuryClient>("treasury", "@oracledesk/bindings-treasury");
     const count = Number((await client.open_market_count()).result);
     const core = this.opts.deployments.contracts.market_core;
     const ids: bigint[] = [];
@@ -1504,7 +1554,7 @@ export class StellarAdapter {
 
   /** `addr`'s balance of the market-core collateral token, in stroops. */
   async collateralBalance(addr: string): Promise<bigint> {
-    const client = await this.client<any>("market_core", "@oracledesk/bindings-market-core");
+    const client = await this.client<TypedMarketCoreClient>("market_core", "@oracledesk/bindings-market-core");
     const config = unwrapContractResult("get_config", (await client.get_config()).result) as { collateral: string };
     return this.readToken(config.collateral, addr);
   }
@@ -1518,6 +1568,11 @@ export class StellarAdapter {
    * Simulates `contractId.method(args)` and returns the decoded result.
    * Read-only: used for contracts without generated bindings (Reflector, SAC).
    */
+  /** Latest ledger sequence used to anchor strategy observations. */
+  async latestLedgerSequence(): Promise<number> {
+    return (await this.rpcServer().getLatestLedger()).sequence;
+  }
+
   async simulateRead(contractId: string, method: string, args: xdr.ScVal[]): Promise<unknown> {
     const source = new Account(this.agent, "0");
     const tx = new TransactionBuilder(source, { fee: "100", networkPassphrase: this.opts.networkPassphrase })
@@ -1602,7 +1657,7 @@ export class StellarAdapter {
 
   /** The attestation-linked evidence citations recorded for `marketId` (resolver `evidence_at`). */
   async attestationEvidence(marketId: bigint): Promise<{ signer: string; outcome: "Yes" | "No" | "Invalid"; traceId: bigint; traceHash: string }[]> {
-    const client = await this.client<any>("resolver", "@oracledesk/bindings-resolver");
+    const client = await this.client<TypedResolverClient>("resolver", "@oracledesk/bindings-resolver");
     const count = Number((await client.evidence_count({ market_id: marketId })).result);
     const out = [];
     for (let index = 0; index < count; index++) {
@@ -1617,24 +1672,138 @@ export class StellarAdapter {
     return out;
   }
 
+
+  /** Current engine manifest commitment for an agent (#347). */
+  async manifestHead(agent: string): Promise<{ version: number; hash: string; uri: string } | undefined> {
+    const raw = await this.simulateRead(this.opts.deployments.contracts.reasoning_registry, "manifest_head", [new Address(agent).toScVal()]);
+    return normalizeManifestRead(raw);
+  }
+
+  /** Manifest commitment active when a trace was published (#347). */
+  async traceManifest(traceId: bigint): Promise<{ version: number; hash: string; uri: string } | undefined> {
+    const raw = await this.simulateRead(
+      this.opts.deployments.contracts.reasoning_registry,
+      "trace_manifest",
+      [xdr.ScVal.scvU64(xdr.Uint64.fromString(traceId.toString()))],
+    );
+    return normalizeManifestRead(raw);
+  }
+
+  /** Commit the uploaded manifest digest using the agent's own auth. */
+  async commitManifest(agent: string, hash: Buffer, uri: string): Promise<AdapterResult<number>> {
+    const args = { agent, hash, uri };
+    return this.run<TypedReasoningRegistryClient, number>(
+      "reasoning_registry",
+      "@oracledesk/bindings-reasoning-registry",
+      "commit_manifest",
+      args,
+      (client, options) => client.commit_manifest(args, options),
+    );
+  }
+
   /** The IPFS CID a registry trace was published with. */
   async traceCid(traceId: bigint): Promise<string> {
     return (await this.traceMetadata(traceId)).cid;
   }
 
   /** CID and on-chain plaintext hash used by the availability probe (#325). */
-  async traceMetadata(traceId: bigint): Promise<{ cid: string; traceHash: string }> {
-    const client = await this.client<any>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+  async traceMetadata(traceId: bigint): Promise<{ cid: string; traceHash: string; verdict?: { tag: string }; agent: string; marketId: bigint; action: TraceActionType }> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     const t = unwrapContractResult("get_trace", (await client.get_trace({ trace_id: traceId })).result) as {
       ipfs_cid: string;
       trace_hash: Uint8Array;
+      agent: string;
+      market_id: bigint;
+      action: TraceActionType;
     };
-    return { cid: t.ipfs_cid, traceHash: Buffer.from(t.trace_hash).toString("hex") };
+    const traceHash = Buffer.from(t.trace_hash);
+    const rawVerdict = unwrapContractResult(
+      "trace_verdict",
+      (await client.trace_verdict({ trace_id: traceId, received_hash: traceHash })).result,
+    ) as { tag: string };
+    return { cid: t.ipfs_cid, traceHash: traceHash.toString("hex"), verdict: { tag: rawVerdict.tag }, agent: t.agent, marketId: BigInt(t.market_id), action: t.action };
+  }
+
+  /** Optional Ed25519 attestation stored with a trace. */
+  async traceSignature(traceId: bigint): Promise<{ publicKey: Buffer; signature: Buffer } | undefined> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const raw = (await client.get_trace_signature({ trace_id: traceId })).result as unknown;
+    if (raw === null || raw === undefined) return undefined;
+    let pair: unknown = raw;
+    if (typeof raw === "object" && raw !== null && "tag" in raw) {
+      const option = raw as { tag?: unknown; values?: unknown[] };
+      if (option.tag === "None") return undefined;
+      if (option.tag === "Some" && Array.isArray(option.values)) pair = option.values[0];
+    }
+    if (!Array.isArray(pair) || pair.length !== 2 || !(pair[0] instanceof Uint8Array) || !(pair[1] instanceof Uint8Array)) {
+      throw new Error("registry returned a malformed trace signature");
+    }
+    return { publicKey: Buffer.from(pair[0]), signature: Buffer.from(pair[1]) };
+  }
+
+  /** Number of registry traces indexed for a market. */
+  async marketTraceCount(marketId: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt((await client.market_trace_count({ market_id: marketId })).result);
+  }
+
+  /** Trace id at a market's stable index. */
+  async marketTraceAt(marketId: bigint, index: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt(unwrapContractResult(
+      "market_trace_at",
+      (await client.market_trace_at({ market_id: marketId, index })).result,
+    ) as unknown as bigint);
   }
 
   /** Number of trace ids that have been allocated. Simulation-only read. */
+  /** Number of traces indexed for an agent. */
+  async agentTraceCount(agent: string): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt((await client.agent_trace_count({ agent })).result);
+  }
+
+  /** Trace id at an agent's stable publish-order index. */
+  async agentTraceAt(agent: string, index: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt(unwrapContractResult("agent_trace_at", (await client.agent_trace_at({ agent, index })).result) as unknown as bigint);
+  }
+
+  /** Number of anchored trace batches for an agent. */
+  async agentBatchCount(agent: string): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt((await client.agent_batch_count({ agent })).result);
+  }
+
+  /** Batch id at an agent's publish-order index. */
+  async agentBatchAt(agent: string, index: bigint): Promise<bigint> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return BigInt(unwrapContractResult("agent_batch_at", (await client.agent_batch_at({ agent, index })).result) as unknown as bigint);
+  }
+
+  /** On-chain anchor record for a batch. */
+  async traceBatch(batchId: bigint): Promise<{ agent: string; root: Buffer; leafCount: number; manifestCid: string; publishedAt: bigint }> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const batch = unwrapContractResult("get_batch", (await client.get_batch({ batch_id: batchId })).result) as {
+      agent: string; root: Buffer; leaf_count: number; manifest_cid: string; published_at: bigint;
+    };
+    return {
+      agent: String(batch.agent), root: Buffer.from(batch.root), leafCount: Number(batch.leaf_count),
+      manifestCid: batch.manifest_cid, publishedAt: BigInt(batch.published_at),
+    };
+  }
+
+  /** Verify an off-chain derived proof against the registry's anchored root. */
+  async verifyTraceInclusion(batchId: bigint, traceHash: string, index: number, proof: string[]): Promise<boolean> {
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    return Boolean(unwrapContractResult("verify_trace_inclusion", (await client.verify_trace_inclusion({
+      batch_id: batchId, trace_hash: hexToBuffer(traceHash), index,
+      proof: proof.map((hash) => hexToBuffer(hash)),
+    })).result));
+  }
+
   async traceCount(): Promise<bigint> {
-    const client = await this.client<any>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
+    const client = await this.client<TypedReasoningRegistryClient>("reasoning_registry", "@oracledesk/bindings-reasoning-registry");
     return BigInt((await client.trace_count({})).result);
   }
 
@@ -1677,7 +1846,10 @@ export class StellarAdapter {
     action: TraceActionType | string;
     trace_hash: Buffer;
     ipfs_cid: string;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1739,7 +1911,10 @@ export class StellarAdapter {
     ipfs_cid: string;
     signing_key: Buffer;
     signature: Buffer;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, signing_key: args.signing_key, signature: args.signature, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1760,7 +1935,10 @@ export class StellarAdapter {
     ipfs_cid: string;
     expected_seq: bigint;
     prev_trace_hash: Buffer;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishChainedTraceWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1770,6 +1948,44 @@ export class StellarAdapter {
       call,
       // The bindings return AssembledTransaction<Result<T>>; run() unwraps it (same as every wrapper here).
       (client, options) => client.publish_chained_trace(call as Parameters<TypedReasoningRegistryClient["publish_chained_trace"]>[0], options) as never,
+    );
+  }
+
+
+  async publishTraceWithManifest(args: {
+    agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer;
+    ipfs_cid: string; expected_manifest: number;
+  }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_trace_with_manifest", call,
+      (client, options) => client.publish_trace_with_manifest(call, options) as never,
+    );
+  }
+
+  async publishTraceSignedWithManifest(args: { agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer; ipfs_cid: string; signing_key: Buffer; signature: Buffer; expected_manifest: number }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>("reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_trace_signed_with_manifest", call, (client, options) => client.publish_trace_signed_with_manifest(call, options) as never);
+  }
+
+  async publishChainedTraceWithManifest(args: { agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer; ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; expected_manifest: number }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>("reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_chained_trace_with_manifest", call, (client, options) => client.publish_chained_trace_with_manifest(call, options) as never);
+  }
+
+  async publishChainedTraceSignedWithManifest(args: {
+    agent: string; market_id: bigint; action: TraceActionType | string; trace_hash: Buffer;
+    ipfs_cid: string; expected_seq: bigint; prev_trace_hash: Buffer; signing_key: Buffer;
+    signature: Buffer; expected_manifest: number;
+  }): Promise<AdapterResult<bigint>> {
+    const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
+    const call = { ...args, action };
+    return this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry", "publish_chained_trace_signed_with_manifest", call,
+      (client, options) => client.publish_chained_trace_signed_with_manifest(call, options) as never,
     );
   }
 
@@ -1784,7 +2000,10 @@ export class StellarAdapter {
     prev_trace_hash: Buffer;
     signing_key: Buffer;
     signature: Buffer;
+    expected_manifest?: number;
   }): Promise<AdapterResult<bigint>> {
+    const expectedManifest = args.expected_manifest ?? this.manifestVersion;
+    if (expectedManifest !== undefined) return this.publishChainedTraceSignedWithManifest({ agent: args.agent, market_id: args.market_id, action: args.action, trace_hash: args.trace_hash, ipfs_cid: args.ipfs_cid, expected_seq: args.expected_seq, prev_trace_hash: args.prev_trace_hash, signing_key: args.signing_key, signature: args.signature, expected_manifest: expectedManifest });
     const action = typeof args.action === "string" ? toTraceAction(args.action) : args.action;
     const call = { ...args, action };
     return this.run<TypedReasoningRegistryClient, bigint>(
@@ -1943,15 +2162,36 @@ export class StellarAdapter {
       trace_hash: hexToBuffer(args.traceHash),
       ipfs_cid: args.ipfsCid,
       decision_hash: hexToBuffer(args.decisionHash),
+      ...(this.manifestVersion === undefined ? {} : { expected_manifest: this.manifestVersion }),
     };
+    const method = this.manifestVersion === undefined ? "publish_decision_trace" : "publish_decision_trace_with_manifest";
     const result = await this.run<TypedReasoningRegistryClient, bigint>(
-      "reasoning_registry",
-      "@oracledesk/bindings-reasoning-registry",
-      "publish_decision_trace",
-      call,
-      (client, options) => client.publish_decision_trace(call, options),
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry", method, call,
+      (client, options) => this.manifestVersion === undefined
+        ? client.publish_decision_trace(call, options)
+        : client.publish_decision_trace_with_manifest(call, options),
     );
     if (result.dryRun) throw new NotSubmittedError("publishDecisionTrace requires live mode");
+    return { traceId: BigInt(result.value) };
+  }
+
+  async publishChainedDecisionTrace(args: {
+    agent: string; marketId: bigint; action: TraceActionType | string; traceHash: string;
+    ipfsCid: string; expectedSeq: bigint; prevTraceHash: Buffer; decisionHash: string;
+  }): Promise<{ traceId: bigint }> {
+    if (this.manifestVersion === undefined) throw new Error("manifest must be checked before publishing a chained decision trace");
+    const call = {
+      agent: args.agent, market_id: args.marketId, action: toTraceAction(args.action),
+      trace_hash: hexToBuffer(args.traceHash), ipfs_cid: args.ipfsCid,
+      expected_seq: args.expectedSeq, prev_trace_hash: args.prevTraceHash,
+      decision_hash: hexToBuffer(args.decisionHash), expected_manifest: this.manifestVersion,
+    };
+    const result = await this.run<TypedReasoningRegistryClient, bigint>(
+      "reasoning_registry", "@oracledesk/bindings-reasoning-registry",
+      "publish_chained_decision_trace_with_manifest", call,
+      (client, options) => client.publish_chained_decision_trace_with_manifest(call, options),
+    );
+    if (result.dryRun) throw new NotSubmittedError("publishChainedDecisionTrace requires live mode");
     return { traceId: BigInt(result.value) };
   }
 

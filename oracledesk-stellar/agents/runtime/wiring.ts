@@ -367,8 +367,13 @@ export function traderRiskCheck(
  * a dedicated key (TRACE_SIGNING_SECRET) or a remote signer, never the
  * transaction key. Absent `traceChain` (older test tunables) means legacy.
  */
-export function traceChainFor(t: Pick<Tunables, "traceChain" | "tracePublish"> | Partial<Pick<Tunables, "traceChain" | "tracePublish">>): TraceChainConfig {
+export function traceChainFor(t: Pick<Tunables, "traceChain" | "tracePublish" | "env"> | Partial<Pick<Tunables, "traceChain" | "tracePublish" | "env">>): TraceChainConfig {
   const c = t.traceChain;
+  const version = Number(t.env?.MANIFEST_VERSION);
+  const hash = t.env?.MANIFEST_HASH?.toLowerCase();
+  const manifest = Number.isSafeInteger(version) && version >= 1 && hash && /^[0-9a-f]{64}$/.test(hash)
+    ? { version, hash }
+    : undefined;
   // #482: per-trace isolation knobs ride along on the chain config so every
   // publishing task shares them.
   const publish = t.tracePublish
@@ -378,13 +383,13 @@ export function traceChainFor(t: Pick<Tunables, "traceChain" | "tracePublish"> |
         backoffMaxMs: t.tracePublish.backoffMaxMs,
       }
     : undefined;
-  if (!c) return { mode: "legacy", ...(publish ? { publish } : {}) };
+  if (!c) return { mode: "legacy", ...(manifest ? { manifest } : {}), ...(publish ? { publish } : {}) };
   const signer = c.signingSecret
     ? localTraceSigner(c.signingSecret)
     : c.signerUrl && c.signerPubkey
       ? remoteTraceSigner({ url: c.signerUrl, publicKey: c.signerPubkey })
       : undefined;
-  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch, ...(publish ? { publish } : {}) };
+  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch, ...(manifest ? { manifest } : {}), ...(publish ? { publish } : {}) };
 }
 
 export function makerDeps(t: Tunables, adapter: StellarAdapter, deployments: Deployments, store?: TraceStore): MakerDeps {
@@ -488,14 +493,16 @@ export function inventoryDeps(t: Tunables, adapter: StellarAdapter, deployments:
     traceStore: new LocalTraceStore(t.traceStoreDir),
     traceChain: traceChainFor(t),
     treasury: deployments.contracts.treasury,
+    contracts: { marketCore: deployments.contracts.market_core, treasury: deployments.contracts.treasury },
     candidates: async () => {
       const count = await adapter.marketCount();
+      const ledgerSequence = await adapter.latestLedgerSequence();
       const out: InventoryCandidate[] = [];
       for (let id = 0n; id < count; id++) {
         const m = await adapter.getMarket(id);
         if (!m || m.status !== "Open" || m.creator !== deployments.contracts.treasury) continue;
         const [position, value] = await Promise.all([adapter.treasuryPosition(id), adapter.marketValuation(id)]);
-        out.push({ marketId: id, closeTime: m.closeTime, pool: { reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps }, position, lpOwned: true, costBasis: value.cost_basis });
+        out.push({ marketId: id, closeTime: m.closeTime, ledgerSequence, pool: { reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps }, position, lpOwned: true, costBasis: value.cost_basis });
       }
       return out;
     },

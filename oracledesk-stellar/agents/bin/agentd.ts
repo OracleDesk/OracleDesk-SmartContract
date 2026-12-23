@@ -24,10 +24,13 @@
  */
 import "dotenv/config";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";
 import type { TraceStore } from "../core/trace.js";
+import { buildAgentManifest } from "../core/manifest.js";
+import { ensureAgentManifest } from "../runtime/manifest.js";
 import { ConfigError, EXIT_CONFIG, EXIT_KILLED, EXIT_TEMPFAIL, intEnv, parseAgentMode } from "../runtime/config.js";
 import {
   KILL_CODES,
@@ -239,6 +242,58 @@ function defaultFactories(
     scope.feeBudget.prune();
     return { state: scope.state, journal: scope.journal, feeBudget: scope.feeBudget };
   };
+  const checkedManifests = new Set<string>();
+  const manifestReady = async (
+    cfg: Awaited<ReturnType<typeof loadAgentConfig>>,
+    adapter: StellarAdapter,
+  ): Promise<void> => {
+    if (cfg.mode !== "live") return;
+    const key = cfg.agentAddress;
+    if (checkedManifests.has(key)) return;
+    const agentDir = dirname(dirname(fileURLToPath(import.meta.url)));
+    const packageJson = JSON.parse(readFileSync(join(agentDir, "package.json"), "utf8")) as { version?: unknown };
+    if (typeof packageJson.version !== "string" || packageJson.version.length === 0) {
+      throw new ConfigError("agent package.json must declare a version for manifest identity");
+    }
+    let gitCommit = cfg.env.GIT_COMMIT?.trim();
+    if (!gitCommit) {
+      try {
+        gitCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dirname(agentDir), encoding: "utf8" }).trim();
+      } catch {
+        throw new ConfigError("live agent startup needs GIT_COMMIT when the source checkout has no .git metadata");
+      }
+    }
+    if (!gitCommit || !/^[0-9a-f]{7,40}$/i.test(gitCommit)) {
+      throw new ConfigError("manifest GIT_COMMIT must be a 7-40 character hexadecimal commit id");
+    }
+    const lockfile = readFileSync(join(agentDir, "package-lock.json"), "utf8");
+    const manifest = buildAgentManifest({
+      strategy: { name: cfg.env.AGENT_MANIFEST_NAME ?? "oracledesk-agentd", version: packageJson.version, gitCommit },
+      model: null,
+      promptTemplate: null,
+      config: cfg as unknown as Record<string, unknown>,
+      nodeVersion: process.version,
+      lockfile,
+    });
+    const result = await ensureAgentManifest({
+      agent: cfg.agentAddress,
+      manifest,
+      registry: {
+        manifestHead: (agent) => adapter.manifestHead(agent),
+        commitManifest: async (agent, hash, uri) => {
+          const committed = await adapter.commitManifest(agent, hash, uri);
+          if (committed.dryRun) throw new ConfigError("manifest commit cannot run in dry-run mode");
+          return committed.value;
+        },
+      },
+      traceStore: storeFor(cfg),
+      autoCommit: cfg.env.MANIFEST_AUTO_COMMIT === "1",
+    });
+    cfg.env.MANIFEST_VERSION = String(result.version);
+    cfg.env.MANIFEST_HASH = result.hash;
+    adapter.setManifestVersion(result.version);
+    checkedManifests.add(key);
+  };
   /**
    * #349: before a live task publishes, legacy mode must not face an agent
    * that already chains, and chained mode needs a signer bound on-chain.
@@ -246,7 +301,9 @@ function defaultFactories(
    */
   const checkedChains = new Set<string>();
   const traceChainReady = async (cfg: Awaited<ReturnType<typeof loadAgentConfig>>, adapter: StellarAdapter): Promise<void> => {
-    if (cfg.mode !== "live" || checkedChains.has(adapter.agent)) return;
+    if (cfg.mode !== "live") return;
+    await manifestReady(cfg, adapter);
+    if (checkedChains.has(adapter.agent)) return;
     try {
       await ensureTraceChainReady(adapter, traceChainFor(cfg), jsonLogger());
     } catch (err) {
@@ -344,7 +401,8 @@ function defaultFactories(
       scope.treasury ??= cfg.deployments.contracts.treasury;
       const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       claimAgent(cfg, "TRADER");
-      return lane(arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
+      await traceChainReady(cfg, adapter);
+      return lane(arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), traceChain: traceChainFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
         intervalMs: intEnv(env, "ARB_INTERVAL_MS", 60_000),
       }), cfg.agentAddress);
     },
@@ -355,6 +413,7 @@ function defaultFactories(
       const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
       claimAgent(cfg, "TRADER");
+      await manifestReady(cfg, adapter);
       return lane(guardTask({ adapter }, { intervalMs: intEnv(env, "GUARD_INTERVAL_MS", 30_000) }), cfg.agentAddress);
     },
   };

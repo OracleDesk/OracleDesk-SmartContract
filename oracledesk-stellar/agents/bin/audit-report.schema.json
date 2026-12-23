@@ -1,0 +1,278 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracledesk.dev/schemas/audit-report-v1.json",
+  "title": "OracleDesk Audit Report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "reportId",
+    "generatedAt",
+    "agent",
+    "entries",
+    "exitCode",
+    "summary",
+    "manifestVersions"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "reportId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "generatedAt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "agent": {
+      "type": "string"
+    },
+    "market": {
+      "type": "string"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "traceId",
+          "recordedDecision",
+          "reDerivedDecision",
+          "onChainEffect",
+          "traceContent",
+          "verdict",
+          "timestamp"
+        ],
+        "properties": {
+          "traceId": {
+            "type": "string"
+          },
+          "recordedDecision": {
+            "$ref": "#/$defs/decision"
+          },
+          "reDerivedDecision": {
+            "$ref": "#/$defs/decision"
+          },
+          "onChainEffect": {
+            "type": "object",
+            "required": [
+              "txHash",
+              "amount",
+              "shares"
+            ],
+            "properties": {
+              "txHash": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "string"
+              },
+              "shares": {
+                "type": "string"
+              }
+            }
+          },
+          "traceContent": {
+            "type": "object",
+            "required": [
+              "hash",
+              "inputs",
+              "strategyVersion",
+              "timestamp"
+            ],
+            "properties": {
+              "hash": {
+                "type": "string"
+              },
+              "inputs": {
+                "type": "object"
+              },
+              "strategyVersion": {
+                "type": "string"
+              },
+              "timestamp": {
+                "type": "number"
+              }
+            }
+          },
+          "verdict": {
+            "enum": [
+              "match",
+              "deviation",
+              "mismatch",
+              "unverifiable"
+            ]
+          },
+          "validation": {
+            "enum": [
+              "ok",
+              "late",
+              "legacy-unchecked",
+              "rejected"
+            ]
+          },
+          "deviationReason": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "integer"
+          },
+          "signature": {
+            "type": "string"
+          },
+          "integrity": {
+            "type": "object",
+            "required": [
+              "hash",
+              "cid",
+              "signature"
+            ],
+            "properties": {
+              "hash": {
+                "enum": [
+                  "ok",
+                  "mismatch",
+                  "unavailable"
+                ]
+              },
+              "cid": {
+                "enum": [
+                  "ok",
+                  "trace-hash-only",
+                  "mismatch"
+                ]
+              },
+              "signature": {
+                "enum": [
+                  "ok",
+                  "bad",
+                  "unsigned"
+                ]
+              },
+              "registryVerdict": {
+                "type": "string"
+              },
+              "chain": {
+                "enum": [
+                  "ok",
+                  "bad",
+                  "unavailable"
+                ]
+              },
+              "merkle": {
+                "enum": [
+                  "ok",
+                  "unbatched",
+                  "bad",
+                  "unavailable"
+                ]
+              }
+            }
+          },
+          "batchId": {
+            "type": "string"
+          },
+          "batchIndex": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "reconciliation": {
+      "type": "object"
+    },
+    "eventSourceGap": {
+      "type": "string"
+    },
+    "exitCode": {
+      "enum": [
+        0,
+        2,
+        3,
+        4
+      ]
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "totalTraces",
+        "matchedCount",
+        "deviationCount",
+        "mismatchCount",
+        "unverifiableCount"
+      ],
+      "properties": {
+        "totalTraces": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matchedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deviationCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mismatchCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unverifiableCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "signer": {
+      "type": "string"
+    },
+    "signature": {
+      "type": "string"
+    },
+    "manifestVersions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "version",
+          "count"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "decision": {
+      "type": "object",
+      "required": [
+        "action",
+        "amount",
+        "minSharesOut"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "amount": {
+          "type": "string"
+        },
+        "minSharesOut": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -723,3 +723,72 @@ leg and unwind through the treasury's bounded entrypoints —
   fallback (`router:done` / `router:failed` journal steps).
 - **agentd.** `npm run agentd -- --tasks arbitrage` runs the task; it is
   registered but off unless `ARB_ENABLED=1`.
+
+
+## Agent manifest enforcement (#347)
+
+`agents/core/manifest.ts` builds the v1 engine identity from the strategy name/version and source commit, optional model identity, prompt-template digest, an allow-listed and secret-redacted decision configuration, Node version, and lockfile digest. The commitment is domain-separated:
+
+```text
+sha256("oracledesk.manifest.v1" || canonicalize(manifest))
+```
+
+The startup coordinator in `agents/runtime/manifest.ts` compares this digest with `manifest_head(agent)`. A matching head returns its version. A missing or changed head fails closed unless auto-commit is explicitly enabled; auto-commit uploads canonical manifest JSON to the configured `TraceStore`, commits the digest, and reads the head back to confirm it. A commit that cannot be confirmed prevents startup.
+
+The coordinator is adapter-agnostic so runtime policy can be tested with fake RPC. Until registry WASM and generated bindings expose the new manifest entrypoints, do not enable auto-commit in a live deployment. A v3 trace must carry `{version, hash}` and verifiers must compare both fields to `trace_manifest(trace_id)`; an absent registry record is not a valid binding.
+
+Upgrade procedure: deploy the registry build with manifest entrypoints, regenerate and install the registry binding, commit the current manifest, then restart the agent. If the engine changes, commit the new manifest before starting the new process. Set `MANIFEST_AUTO_COMMIT=1` only for a controlled rollout where the operator intends the running engine to become the committed head.
+
+
+## Trace audit CLI (#345)
+
+The audit CLI verifies the canonical trace hash and content-addressed CID, checks
+registry verdicts and manifest bindings, and reconciles trace decisions against
+market-core and treasury events. It does not re-execute strategies: a trace with
+no available action evidence remains explicitly unverifiable rather than being
+treated as a successful trade.
+
+```bash
+# Audit one trace, all traces for a market, or all traces for an agent
+npx tsx bin/audit.ts trace <trace-id>
+npx tsx bin/audit.ts market <market-id> --events rpc:<from-ledger>:<to-ledger>
+npx tsx bin/audit.ts agent <agent-address> --events file:<decoded-events.jsonl>
+
+# Export decoded events and treasury transaction-call attribution for later audits
+npx tsx bin/audit.ts export-events <from-ledger> <to-ledger> [events.jsonl]
+
+# Verify a signed report (AUDIT_REPORT_SIGNING_SECRET signs when set)
+npx tsx bin/audit.ts verify-report <audit-report.json>
+```
+
+Event logs must include decoded contract events and the `TransactionCall` records
+produced by `export-events`; those records retain the transaction envelope's
+agent, market, action, side and amount. RPC retention gaps and missing envelope
+attribution are reported as incomplete evidence. Exit codes are 0 for a clean
+audit, 2 for integrity/signature failures, 3 for reconciliation failures, and 4
+when required evidence is incomplete. Reports use version 1 and include a
+stable report identifier and optional Ed25519 signature.
+
+
+## Trace audit CLI (#345)
+
+The audit CLI verifies registry records, content-addressed trace CIDs and hashes,
+agent-chain links, Ed25519 attestations, v1/v2 Merkle batch manifests and on-chain
+inclusion proofs, then reconciles decisions with market-core and treasury events
+without re-executing strategies.
+
+```bash
+npx tsx bin/audit.ts trace <trace-id>
+npx tsx bin/audit.ts market <market-id> --events rpc:<from-ledger>:<to-ledger>
+npx tsx bin/audit.ts agent <agent-address> --events file:<decoded-events.jsonl>
+npx tsx bin/audit.ts export-events <from-ledger> <to-ledger> [events.jsonl]
+AUDIT_SIGNING_KEY=S... npx tsx bin/audit.ts market <market-id> --events rpc:<from>:<to> --sign
+npx tsx bin/audit.ts verify-report <audit-report.json>
+```
+
+JSONL exports include decoded contract events, transaction-envelope calls, and an
+`EventSourceGap` record whenever the RPC retention window omitted requested history.
+Offline audits preserve that gap and return exit code 4. Exit codes are 0 for a
+clean reconciliation, 2 for integrity/signature failure, 3 for reconciliation
+failure, and 4 when evidence is incomplete. Reports use schema version 1, stable
+report identifiers, manifest-version counts, and optional Ed25519 signatures.

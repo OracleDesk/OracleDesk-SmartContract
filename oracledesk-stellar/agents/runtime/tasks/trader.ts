@@ -11,7 +11,7 @@ import { deltaBps, type Inventory } from "../../core/inventory.js";
 import { decide, finalize } from "../../core/trade-plan.js";
 import type { FairValueResult, MarketState } from "../../core/strategy.js";
 import type { CapsView, Holdings, SizingParams } from "../../core/sizing.js";
-import { buildTrace, buildTraceV2, decisionHashBuy, type FairValueEstimate, type TraceStore } from "../../core/trace.js";
+import { buildTrace, buildRuntimeTrace, decisionHashBuy, type FairValueEstimate, type TraceStore } from "../../core/trace.js";
 import {
   isDueDiligenceApproved,
   rejectChangedState,
@@ -261,15 +261,28 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
             extensions: { decision, sizing: decision.sizing, dueDiligence: verdict, limitPriceBps },
           })
         : undefined;
-      const built = v2 ?? buildTrace({
-        agent: "trader",
-        marketId: market.marketId,
-        action: approved ? "buy" : "skip",
-        reasoning: approved
-          ? decision.reasoning
-          : `trade rejected by due diligence: ${verdict.reasons.map((reason) => reason.code).join(", ")}`,
-        inputs: { market, fairValueBps, ...(c.fairValue ? { fairValue: c.fairValue } : {}), decision, sizing: decision.sizing, dueDiligence: verdict },
-      });
+      if (deps.traceChain?.manifest && approved && !v2) {
+        throw new Error("manifest v3 requires complete v2 trade context; refusing an unbound live trade trace");
+      }
+      const fallbackReasoning = approved
+        ? decision.reasoning
+        : `trade rejected by due diligence: ${verdict.reasons.map((reason) => reason.code).join(", ")}`;
+      const fallbackInputs = { market, fairValueBps, ...(c.fairValue ? { fairValue: c.fairValue } : {}), decision, sizing: decision.sizing, dueDiligence: verdict };
+      const built = v2 ?? (deps.traceChain?.manifest
+        ? buildRuntimeTrace({
+            agent: "trader",
+            marketId: String(market.marketId),
+            action: "skip",
+            reasoning: fallbackReasoning,
+            inputs: fallbackInputs,
+          }, deps.traceChain.manifest)
+        : buildTrace({
+            agent: "trader",
+            marketId: market.marketId,
+            action: approved ? "buy" : "skip",
+            reasoning: fallbackReasoning,
+            inputs: fallbackInputs,
+          }));
       const { cid } = await deps.traceStore.put(built.hash, built.json);
       ctx.log.info("TRADER_TRACE", { trace: built.hash, cid });
 
@@ -349,13 +362,13 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
         };
       }, `buy:${key}`, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
       if (submission.kind === "rejected") {
-        const rejectedTrace = buildTrace({
+        const rejectedTrace = buildRuntimeTrace({
           agent: "trader",
           marketId: market.marketId,
           action: "skip",
           reasoning: `trade rejected by final due-diligence recheck: ${submission.verdict.reasons.map((reason) => reason.code).join(", ")}`,
           inputs: { market, fairValueBps, decision, dueDiligence: submission.verdict },
-        });
+        }, deps.traceChain?.manifest);
         const rejectedTraceStore = await deps.traceStore.put(rejectedTrace.hash, rejectedTrace.json);
         ctx.log.warn("TRADER_DUE_DILIGENCE_REJECTED", { market: market.marketId, verdict: submission.verdict });
         if (live) {
@@ -421,7 +434,7 @@ export function buyTraceV2(
         ...(c.fairValue.model ? { model: c.fairValue.model } : {}),
       }
     : { bps: c.fairValueBps, source: "static", observedAt: c.ledgerCloseTime };
-  return buildTraceV2({
+  return buildRuntimeTrace({
     agent: "trader",
     marketId: String(m.marketId),
     action: "buy",
@@ -443,5 +456,5 @@ export function buyTraceV2(
       contracts: deps.contracts,
       extensions: order.extensions,
     },
-  });
+  }, deps.traceChain?.manifest);
 }

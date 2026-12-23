@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   ipfsUrl,
+  checkCidAgainstTraceHash,
   verifyBatchInclusion,
   verifyChain,
   verifyEd25519Signature,
@@ -142,3 +143,12 @@ test("verifyEd25519Signature verifies valid signatures and rejects bad ones", ()
   assert.equal(verifyEd25519Signature(rawPubkey, message, tamperedSig), false);
 });
 
+
+test("checks an IPFS CIDv1 SHA-256 multihash against the on-chain trace hash", () => {
+  const cid = "bafkreicecnx2gvntm6fbcrvnc336qze6st5u7qq7457igegamd3bzkx7ri";
+  const hash = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+  assert.deepEqual(checkCidAgainstTraceHash({ kind: "ipfs", cid, path: [] }, hash), { level: "cid-multihash", ok: true });
+  assert.deepEqual(checkCidAgainstTraceHash({ kind: "ipfs", cid, path: [] }, "00".repeat(32)), { level: "cid-multihash", ok: false });
+  assert.deepEqual(checkCidAgainstTraceHash({ kind: "ipfs", cid: "not-a-cid", path: [] }, hash), { level: "cid-multihash", ok: false });
+  assert.deepEqual(checkCidAgainstTraceHash({ kind: "ipfs", cid, path: ["trace.json"] }, hash), { level: "trace-hash-only" });
+});

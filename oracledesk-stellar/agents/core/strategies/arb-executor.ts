@@ -40,7 +40,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { BPS, buyWithinLimit, calcSell, collateralForShares, MathError, sellWithinLimit } from "../fpmm.js";
-import { buildTrace, type TraceStore } from "../trace.js";
+import { buildRuntimeTrace, type TraceStore } from "../trace.js";
 import { unwindFloorProceeds, unwindLimitBps, type LegLimits } from "./arb-limits.js";
 import type { ArbLeg, ArbPlan, MarketSnapshot, Side } from "./arbitrage.js";
 
@@ -139,6 +139,7 @@ export interface ExecutorDeps {
   chain: ArbChain;
   journal: ArbJournal;
   traceStore: TraceStore;
+  manifest?: { version: number; hash: string };
   /** ARB_MAX_LEG_LOSS: how much more a leg may cost than planned. */
   maxLegLoss: bigint;
   /** ARB_MAX_UNWIND_RETRIES */
@@ -243,13 +244,13 @@ class Run {
 
   /** Publishes a trace for this plan and enqueues it as pending (#349 hook). */
   async trace(action: string, inputs: Record<string, unknown>, marketId: bigint): Promise<void> {
-    const built = buildTrace({
+    const built = buildRuntimeTrace({
       agent: "trader",
       marketId: Number(marketId),
       action,
       reasoning: `arbitrage ${this.plan.relationType} ${this.plan.relationId}`,
       inputs,
-    });
+    }, this.d.manifest);
     const { cid } = await this.d.traceStore.put(built.hash, built.json);
     this.d.pendingTrace?.({ marketId, action, traceHash: built.hash, cid });
     await this.d.chain.publishTrace({ marketId, traceHash: built.hash, cid });

@@ -13,8 +13,8 @@ use integration_tests::{
     world::{World, MARKET_CLOSE, SEED, START_TIME, USDC},
 };
 use soroban_sdk::{
-    testutils::{AuthorizedFunction, AuthorizedInvocation},
-    Address, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke, AuthorizedFunction, AuthorizedInvocation},
+    Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
 };
 
 fn invocation(
@@ -1135,6 +1135,108 @@ fn auth_treasury_admin_propose_op_and_collect_market_fees() {
             vec![],
         )]
     );
+}
+
+#[test]
+fn timelock_executes_collect_market_fees_and_returns_the_non_unit_value() {
+    let w = World::new();
+    let market = w.create_market(MARKET_CLOSE, 5_000);
+    let amount = 10 * USDC;
+    w.env.set_auths(&[]);
+    w.treasury
+        .mock_auths(&[MockAuth {
+            address: &w.agent,
+            invoke: &MockAuthInvoke {
+                contract: &w.treasury_id,
+                fn_name: "agent_buy",
+                args: (w.agent.clone(), market, treasury::Outcome::Yes, amount, 0_i128).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .agent_buy(&w.agent, &market, &treasury::Outcome::Yes, &amount, &0_i128);
+
+    // Transfer treasury administration to the timelock through its delayed
+    // accept_admin self-call, exactly as a deployed governance handover does.
+    w.env.set_auths(&[]);
+    w.treasury
+        .mock_auths(&[MockAuth {
+            address: &w.admin,
+            invoke: &MockAuthInvoke {
+                contract: &w.treasury_id,
+                fn_name: "propose_admin",
+                args: (w.timelock_id.clone(),).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .propose_admin(&w.timelock_id);
+
+    let salt = BytesN::from_array(&w.env, &[31u8; 32]);
+    let accept = timelock::Call {
+        target: w.treasury_id.clone(),
+        fn_name: Symbol::new(&w.env, "accept_admin"),
+        args: Vec::new(&w.env),
+    };
+    let accept_id = w.timelock
+        .mock_auths(&[MockAuth {
+            address: &w.proposer,
+            invoke: &MockAuthInvoke {
+                contract: &w.timelock_id,
+                fn_name: "schedule_op",
+                args: (accept.clone(), None::<BytesN<32>>, salt.clone()).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .schedule_op(&accept, &None, &salt);
+    w.env.ledger().set_timestamp(w.env.ledger().timestamp() + timelock::MIN_DELAY);
+    w.timelock
+        .mock_auths(&[MockAuth {
+            address: &w.executor,
+            invoke: &MockAuthInvoke {
+                contract: &w.timelock_id,
+                fn_name: "execute_op",
+                args: (accept_id.clone(),).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .execute_op(&accept_id);
+    assert_eq!(w.treasury.admin(), w.timelock_id);
+
+    let fee_salt = BytesN::from_array(&w.env, &[32u8; 32]);
+    let collect = timelock::Call {
+        target: w.treasury_id.clone(),
+        fn_name: Symbol::new(&w.env, "collect_market_fees"),
+        args: (market,).into_val(&w.env),
+    };
+    let collect_id = w.timelock
+        .mock_auths(&[MockAuth {
+            address: &w.proposer,
+            invoke: &MockAuthInvoke {
+                contract: &w.timelock_id,
+                fn_name: "schedule_op",
+                args: (collect.clone(), None::<BytesN<32>>, fee_salt.clone()).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .schedule_op(&collect, &None, &fee_salt);
+    w.env.ledger().set_timestamp(w.env.ledger().timestamp() + timelock::MIN_DELAY);
+    let results = w.timelock
+        .mock_auths(&[MockAuth {
+            address: &w.executor,
+            invoke: &MockAuthInvoke {
+                contract: &w.timelock_id,
+                fn_name: "execute_op",
+                args: (collect_id.clone(),).into_val(&w.env),
+                sub_invokes: &[],
+            },
+        }])
+        .execute_op(&collect_id);
+    assert_eq!(results.len(), 1);
+    let collected = i128::try_from_val(&w.env, &results.get(0).unwrap()).unwrap();
+    assert!(collected > 0, "market-core trade fees must flow through the timelock");
+    let emitted_result = w.env.events().all().events().iter().find(|event| {
+        event.contract_id == &w.timelock_id && event.topics[0] == Symbol::new(&w.env, "CallExecuted")
+    }).and_then(|event| i128::try_from_val(&w.env, &event.data).ok());
+    assert_eq!(emitted_result, Some(collected), "CallExecuted must emit the non-unit return value");
 }
 
 #[test]

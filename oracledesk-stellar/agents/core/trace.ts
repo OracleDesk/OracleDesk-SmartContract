@@ -241,6 +241,8 @@ export type TraceActionV2 =
   | "buy"
   | "sell"
   | "create_market"
+  | "propose_market"
+  | `other:${string}`
   | "inventory_rebalance"
   | "risk_reject"
   | "skip"
@@ -339,6 +341,35 @@ export function buildTrace(input: Omit<ReasoningTrace, "timestamp"> & { timestam
   return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
 }
 
+export type ReasoningTraceV3 = ReasoningTraceV2 extends infer T
+  ? T extends { schemaVersion: 2 }
+    ? Omit<T, "schemaVersion"> & {
+        schemaVersion: 3;
+        manifest: { version: number; hash: string };
+      }
+    : never
+  : never;
+
+export type RuntimeTraceInput = ReasoningTraceV2 extends infer T
+  ? T extends { schemaVersion: 2 }
+    ? Omit<T, "schemaVersion" | "timestamp"> & {
+        timestamp?: number;
+      }
+    : never
+  : never;
+
+export type TraceV3Input = RuntimeTraceInput extends infer T
+  ? T extends object
+    ? T & { manifest: { version: number; hash: string } }
+    : never
+  : never;
+
+export interface BuiltTraceV3 {
+  trace: ReasoningTraceV3;
+  json: string;
+  hash: string;
+}
+
 export interface BuiltTraceV2 {
   trace: ReasoningTraceV2;
   json: string;
@@ -390,12 +421,38 @@ export function buildTraceV2(
   return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
 }
 
+/** Build a v3 trace that commits to the registry manifest version and hash. */
+export function buildTraceV3(input: TraceV3Input): BuiltTraceV3 {
+  const { manifest, ...base } = input;
+  if (!Number.isSafeInteger(manifest.version) || manifest.version < 1 || !/^[0-9a-f]{64}$/i.test(manifest.hash)) {
+    throw new TypeError("trace manifest requires a positive version and a 32-byte hex hash");
+  }
+  // Reuse v2's semantic checks without changing the v1/v2 canonical encodings.
+  const v2 = buildTraceV2(base);
+  const trace = {
+    ...v2.trace,
+    schemaVersion: 3 as const,
+    manifest: { version: manifest.version, hash: manifest.hash.toLowerCase() },
+  } as ReasoningTraceV3;
+  const json = canonicalize(trace);
+  return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
+}
+
 /**
  * Where a built trace's JSON is persisted before its CID goes on-chain.
  * `LocalTraceStore` is the dry-run/dev default (writes under a local
  * directory); a real deployment swaps in an IPFS-pinning implementation of
  * this same interface without touching any calling code.
  */
+
+/** Runtime trace builder: v3 is mandatory once a manifest is committed. */
+export function buildRuntimeTrace(
+  input: RuntimeTraceInput,
+  manifest?: { version: number; hash: string },
+): BuiltTraceV2 | BuiltTraceV3 {
+  return manifest ? buildTraceV3({ ...input, manifest }) : buildTraceV2(input);
+}
+
 export interface TraceStore {
   put(hash: string, json: string): Promise<{ cid: string }>;
 }

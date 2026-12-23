@@ -139,6 +139,7 @@ export async function arbitrageTick(d: ArbDeps, ctx: TaskContext): Promise<void>
     chain: adapterChain(d.adapter, ctx),
     journal,
     traceStore: d.traceStore,
+    manifest: d.traceChain?.manifest,
     maxLegLoss: d.cfg.maxLegLoss,
     maxUnwindRetries: d.cfg.maxUnwindRetries,
     now: d.nowSecs,

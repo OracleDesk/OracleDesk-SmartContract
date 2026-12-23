@@ -104,6 +104,7 @@ export function decodeTraceEnvelope(
 export async function verifyTraceResponse(
   response: Response,
   onChainTraceHash: string,
+  manifestRecord?: TraceManifestReference,
 ): Promise<{ verified: boolean; bytes: Uint8Array; trace: any }> {
   const bytes = new Uint8Array(await response.arrayBuffer());
 
@@ -116,6 +117,9 @@ export async function verifyTraceResponse(
   // Parse content
   const text = new TextDecoder("utf-8").decode(bytes);
   const trace = JSON.parse(text);
+  if (trace?.schemaVersion === 3 && !verifyManifestBinding(trace, manifestRecord)) {
+    throw new Error("Trace manifest does not match the reasoning-registry commitment");
+  }
 
   return { verified, bytes, trace };
 }
@@ -201,4 +205,26 @@ export function fetchKeySet(
   keySetCache.set(origin, pending);
   pending.catch(() => keySetCache.delete(origin));
   return pending;
+}
+// ── #347 Agent-manifest binding ──────────────────────────────────────────
+
+export interface TraceManifestReference {
+  version: number;
+  hash: string;
+}
+
+/** Fail-closed comparison between a v3 trace claim and the registry record. */
+export function verifyManifestBinding(
+  trace: unknown,
+  record: TraceManifestReference | null | undefined,
+): boolean {
+  if (!trace || typeof trace !== "object" || !record) return false;
+  const envelope = trace as { schemaVersion?: unknown; manifest?: unknown };
+  if (envelope.schemaVersion !== 3 || !envelope.manifest || typeof envelope.manifest !== "object") return false;
+  const claimed = envelope.manifest as { version?: unknown; hash?: unknown };
+  const normalize = (hash: string): string => hash.toLowerCase().replace(/^0x/, "");
+  return Number.isSafeInteger(claimed.version) && claimed.version === record.version &&
+    typeof claimed.hash === "string" && /^[0-9a-f]{64}$/i.test(claimed.hash) &&
+    typeof record.hash === "string" && /^[0-9a-f]{64}$/i.test(normalize(record.hash)) &&
+    normalize(claimed.hash) === normalize(record.hash);
 }

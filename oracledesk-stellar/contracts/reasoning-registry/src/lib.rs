@@ -343,6 +343,10 @@ pub enum DataKey {
     MarketTrace(u64, u64),
     TraceLedger(u64),
     TraceDecision(u64),
+    TraceManifest(u64),
+    ManifestHead(Address),
+    Manifest(Address, u32),
+    ManifestRequired(Address),
     Flag(u64),
     Consumer(Address),
     Consumed(u64),
@@ -661,6 +665,10 @@ pub enum Error {
     RevealWindowOpen = 3065,
     /// `mark_reveal_missed` on a commit whose missed deadline was already counted.
     AlreadyMarkedMissed = 3066,
+    ManifestUnchanged = 3067,
+    ManifestRequired = 3068,
+    ManifestChanged = 3069,
+    ManifestVersionOverflow = 3070,
 }
 
 #[contractevent]
@@ -719,6 +727,25 @@ pub struct TraceConsumed {
 pub struct AgentRegistered {
     #[topic]
     pub agent: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManifestRecord {
+    pub hash: BytesN<32>,
+    pub uri: String,
+    pub version: u32,
+    pub committed_at: u64,
+    pub ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManifestCommitted {
+    #[topic]
+    pub agent: Address,
+    pub version: u32,
+    pub hash: BytesN<32>,
 }
 
 #[contractevent]
@@ -962,6 +989,116 @@ impl ReasoningRegistry {
 
     pub fn get_agent(env: Env, agent: Address) -> Option<AgentRecord> {
         Self::load_agent(&env, &agent)
+    }
+
+    /// Commits a new immutable engine manifest for the authenticated agent.
+    /// Versions are monotonic and historical records remain addressable.
+    pub fn commit_manifest(env: Env, agent: Address, hash: BytesN<32>, uri: String) -> Result<u32, Error> {
+        agent.require_auth();
+        let record = Self::load_agent(&env, &agent).ok_or(Error::AgentNotRegistered)?;
+        if !matches!(record.status, AgentStatus::Active) { return Err(Error::AgentNotActive); }
+        if uri.is_empty() { return Err(Error::EmptyCid); }
+        if uri.len() > MAX_CID_LEN { return Err(Error::CidTooLong); }
+        let previous: Option<ManifestRecord> = env.storage().persistent().get(&DataKey::ManifestHead(agent.clone()));
+        if let Some(head) = previous.as_ref() { if head.hash == hash { return Err(Error::ManifestUnchanged); } }
+        let version = match previous { Some(head) => head.version.checked_add(1).ok_or(Error::ManifestVersionOverflow)?, None => 1 };
+        let manifest = ManifestRecord { hash: hash.clone(), uri, version, committed_at: env.ledger().timestamp(), ledger: env.ledger().sequence() };
+        let target = ttl::long_lived_target(&env);
+        Self::put_class(&env, &DataKey::Manifest(agent.clone(), version), &manifest, target);
+        Self::put_class(&env, &DataKey::ManifestHead(agent.clone()), &manifest, target);
+        ManifestCommitted { agent, version, hash }.publish(&env);
+        Ok(version)
+    }
+
+    /// Current manifest commitment, if the agent has committed one.
+    pub fn manifest_head(env: Env, agent: Address) -> Option<ManifestRecord> {
+        env.storage().persistent().get(&DataKey::ManifestHead(agent))
+    }
+
+    /// Historical manifest commitment by monotonically increasing version.
+    pub fn manifest_at(env: Env, agent: Address, version: u32) -> Result<ManifestRecord, Error> {
+        env.storage().persistent().get(&DataKey::Manifest(agent, version)).ok_or(Error::TraceNotFound)
+    }
+
+    /// Manifest that was active when a trace was published.
+    pub fn trace_manifest(env: Env, trace_id: u64) -> Option<ManifestRecord> {
+        let trace: Trace = env.storage().persistent().get(&DataKey::Trace(trace_id))?;
+        let version: u32 = env.storage().persistent().get(&DataKey::TraceManifest(trace_id))?;
+        env.storage().persistent().get(&DataKey::Manifest(trace.agent, version))
+    }
+
+    /// Makes a committed manifest mandatory for subsequent trace publication.
+    pub fn set_manifest_required(env: Env, agent: Address, required: bool) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if Self::load_agent(&env, &agent).is_none() { return Err(Error::AgentNotRegistered); }
+        env.storage().persistent().set(&DataKey::ManifestRequired(agent), &required);
+        Ok(())
+    }
+
+    /// Publishes only if the agent's current manifest is the version used
+    /// to build the trace. The check and write share one Soroban invocation,
+    /// preventing a manifest rotation race (#347).
+    pub fn publish_trace_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        let (id, _) = Self::publish_unchained_impl(&env, agent, market_id, action, trace_hash, ipfs_cid)?;
+        Ok(id)
+    }
+
+    /// Chained decision trace publication with an atomic manifest precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_chained_decision_trace_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        decision_hash: BytesN<32>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        Self::check_decision_action(&action)?;
+        let (id, target) = Self::publish_chained_impl(
+            &env, agent, market_id, action, trace_hash, ipfs_cid, expected_seq, prev_trace_hash,
+        )?;
+        Self::put_class(&env, &DataKey::TraceDecision(id), &decision_hash, target);
+        Ok(id)
+    }
+
+    /// Chained publication with an atomic manifest-version precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_chained_trace_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        let (id, _) = Self::publish_chained_impl(
+            &env, agent, market_id, action, trace_hash, ipfs_cid, expected_seq, prev_trace_hash,
+        )?;
+        Ok(id)
     }
 
     pub fn publish_trace(
@@ -2085,6 +2222,27 @@ impl ReasoningRegistry {
         Ok(out)
     }
 
+    /// Signed publication with an atomic manifest-version precondition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_trace_signed_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        signing_key: BytesN<32>,
+        signature: BytesN<64>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
+        Self::publish_trace_signed(
+            env, agent, market_id, action, trace_hash, ipfs_cid, signing_key, signature,
+        )
+    }
+
     pub fn publish_trace_signed(
         env: Env,
         agent: Address,
@@ -2173,6 +2331,94 @@ impl ReasoningRegistry {
         signature: BytesN<64>,
     ) -> Result<u64, Error> {
         ttl::bump_instance(&env);
+        Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
+        Self::check_head(&env, &agent, expected_seq, &prev_trace_hash)?;
+
+        let keys: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AgentSigningKeys(agent.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut is_active = false;
+        for k in keys.iter() {
+            if k == signing_key {
+                is_active = true;
+                break;
+            }
+        }
+        if !is_active {
+            return Err(Error::InvalidKey);
+        }
+
+        let msg = Self::trace_attestation_message(
+            &env,
+            &agent,
+            market_id,
+            &action,
+            &trace_hash,
+        );
+        env.crypto().ed25519_verify(&signing_key, &msg, &signature);
+
+        let (id, target) = Self::write_trace(
+            &env,
+            agent.clone(),
+            market_id,
+            action,
+            trace_hash.clone(),
+            ipfs_cid,
+        )?;
+        Self::advance_chain(
+            &env,
+            &agent,
+            id,
+            target,
+            expected_seq,
+            prev_trace_hash,
+            trace_hash,
+        );
+
+        let sig_key = DataKey::TraceSignature(id);
+        Self::put_class(&env, &sig_key, &(signing_key.clone(), signature), target);
+
+        // #299: index this trace under the signing key for paged revocation views.
+        let count_key = DataKey::KeyTraceCount(signing_key.clone());
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        Self::put_class(
+            &env,
+            &DataKey::KeyTraceAt(signing_key.clone(), count),
+            &id,
+            target,
+        );
+        Self::put_class(&env, &count_key, &(count + 1), target);
+
+        TraceSigned {
+            trace_id: id,
+            agent,
+            signing_key,
+        }
+        .publish(&env);
+
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_chained_trace_signed_with_manifest(
+        env: Env,
+        agent: Address,
+        market_id: u64,
+        action: TraceAction,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+        expected_seq: u64,
+        prev_trace_hash: BytesN<32>,
+        signing_key: BytesN<32>,
+        signature: BytesN<64>,
+        expected_manifest: u32,
+    ) -> Result<u64, Error> {
+        ttl::bump_instance(&env);
+        let head: ManifestRecord = env.storage().persistent()
+            .get(&DataKey::ManifestHead(agent.clone())).ok_or(Error::ManifestRequired)?;
+        if head.version != expected_manifest { return Err(Error::ManifestChanged); }
         Self::check_publish(&env, &agent, market_id, &action, &ipfs_cid)?;
         Self::check_head(&env, &agent, expected_seq, &prev_trace_hash)?;
 
@@ -3225,6 +3471,10 @@ impl ReasoningRegistry {
         if ipfs_cid.is_empty() {
             return Err(Error::EmptyCid);
         }
+        let manifest_head: Option<ManifestRecord> = env.storage().persistent().get(&DataKey::ManifestHead(agent.clone()));
+        if env.storage().persistent().get::<_, bool>(&DataKey::ManifestRequired(agent.clone())).unwrap_or(false) && manifest_head.is_none() {
+            return Err(Error::ManifestRequired);
+        }
         // Refresh the registration TTL on every publish (#16): without this a
         // long-running agent's `Agent` entry archives and later publishes fail.
         ttl::bump_persistent(
@@ -3265,6 +3515,9 @@ impl ReasoningRegistry {
             published_at: env.ledger().timestamp(),
         };
         Self::put_class(env, &DataKey::Trace(id), &trace, target);
+        if let Some(manifest) = env.storage().persistent().get::<_, ManifestRecord>(&DataKey::ManifestHead(agent.clone())) {
+            Self::put_class(env, &DataKey::TraceManifest(id), &manifest.version, target);
+        }
         Self::put_class(env, &DataKey::TraceLedger(id), &env.ledger().sequence(), target);
 
         let count_key = DataKey::MarketTraceCount(market_id);
@@ -5085,6 +5338,113 @@ mod test {
         assert_eq!(head.head_trace_id, Some(id));
         assert_eq!(client.get_trace_link(&id).unwrap().prev_trace_hash, h1);
         assert_eq!(client.get_trace_signature(&id).unwrap().0, pk);
+    }
+
+
+    #[test]
+    fn chained_signed_trace_is_bound_to_the_expected_manifest_version() {
+        use ed25519_dalek::Signer;
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[9u8; 32]);
+        let manifest_uri = String::from_str(&env, "ipfs://manifest");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &manifest_uri), 1);
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let pk = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let bind = env.as_contract(&client.address, || ReasoningRegistry::key_bind_message(&env, &agent, &pk));
+        client.add_signing_key(&agent, &pk, &BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&bind)).to_bytes()));
+
+        let genesis = BytesN::from_array(&env, &[0u8; 32]);
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        let action = TraceAction::ProposeMarket;
+        let message = env.as_contract(&client.address, || ReasoningRegistry::trace_attestation_message(&env, &agent, NO_MARKET, &action, &hash));
+        let signature = BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&message)).to_bytes());
+        let trace_uri = String::from_str(&env, "ipfs://trace");
+        let expected_seq = 1u64;
+        let args = (&agent, &NO_MARKET, &action, &hash, &trace_uri, &expected_seq, &genesis, &pk, &signature);
+        assert_eq!(
+            client.try_publish_chained_trace_signed_with_manifest(
+                args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, &2,
+            ),
+            Err(Ok(Error::ManifestChanged)),
+        );
+        assert_eq!(client.agent_chain_head(&agent).seq, 0);
+        let id = client.publish_chained_trace_signed_with_manifest(
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, &1,
+        );
+        let record = client.trace_manifest(&id).unwrap();
+        assert_eq!(record.version, 1);
+        assert_eq!(record.hash, manifest_hash);
+    }
+
+    #[test]
+    fn unsigned_and_chained_trace_publication_enforce_manifest_version() {
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[9u8; 32]);
+        let uri = String::from_str(&env, "ipfs://manifest-unsigned");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &uri), 1);
+        let action = TraceAction::ProposeMarket;
+        let first_hash = BytesN::from_array(&env, &[1u8; 32]);
+        let first_uri = String::from_str(&env, "ipfs://trace-first");
+        assert_eq!(client.try_publish_trace_with_manifest(&agent, &NO_MARKET, &action, &first_hash, &first_uri, &2), Err(Ok(Error::ManifestChanged)));
+        let first_id = client.publish_trace_with_manifest(&agent, &NO_MARKET, &action, &first_hash, &first_uri, &1);
+        assert_eq!(client.trace_manifest(&first_id).unwrap().version, 1);
+        let second_hash = BytesN::from_array(&env, &[2u8; 32]);
+        let second_uri = String::from_str(&env, "ipfs://trace-second");
+        let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+        assert_eq!(client.try_publish_chained_trace_with_manifest(&agent, &NO_MARKET, &action, &second_hash, &second_uri, &1, &zero_hash, &2), Err(Ok(Error::ManifestChanged)));
+        let second_id = client.publish_chained_trace_with_manifest(&agent, &NO_MARKET, &action, &second_hash, &second_uri, &1, &zero_hash, &1);
+        assert_eq!(client.trace_manifest(&second_id).unwrap().version, 1);
+    }
+
+    #[test]
+    fn decision_trace_publication_checks_and_records_manifest_version() {
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[3u8; 32]);
+        let uri = String::from_str(&env, "ipfs://decision-manifest");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &uri), 1);
+        let trace_hash = BytesN::from_array(&env, &[4u8; 32]);
+        let decision_hash = BytesN::from_array(&env, &[5u8; 32]);
+        let action = TraceAction::CreateMarket;
+        let trace_uri = String::from_str(&env, "ipfs://decision-trace");
+        assert_eq!(
+            client.try_publish_decision_trace_with_manifest(&agent, &NO_MARKET, &action, &trace_hash, &trace_uri, &decision_hash, &2),
+            Err(Ok(Error::ManifestChanged)),
+        );
+        let id = client.publish_decision_trace_with_manifest(&agent, &NO_MARKET, &action, &trace_hash, &trace_uri, &decision_hash, &1);
+        assert_eq!(client.trace_manifest(&id).unwrap().version, 1);
+    }
+
+    #[test]
+    fn signed_trace_is_bound_to_the_expected_manifest_version() {
+        use ed25519_dalek::Signer;
+        let (env, client, _, agent) = setup();
+        client.register_agent(&agent);
+        let manifest_hash = BytesN::from_array(&env, &[8u8; 32]);
+        let manifest_uri = String::from_str(&env, "ipfs://manifest-signed");
+        assert_eq!(client.commit_manifest(&agent, &manifest_hash, &manifest_uri), 1);
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]);
+        let pk = BytesN::from_array(&env, &sk.verifying_key().to_bytes());
+        let bind = env.as_contract(&client.address, || ReasoningRegistry::key_bind_message(&env, &agent, &pk));
+        client.add_signing_key(&agent, &pk, &BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&bind)).to_bytes()));
+
+        let hash = BytesN::from_array(&env, &[6u8; 32]);
+        let action = TraceAction::ProposeMarket;
+        let message = env.as_contract(&client.address, || ReasoningRegistry::trace_attestation_message(&env, &agent, NO_MARKET, &action, &hash));
+        let signature = BytesN::from_array(&env, &sk.sign(&bytes_to_vec(&message)).to_bytes());
+        let uri = String::from_str(&env, "ipfs://signed-trace");
+        assert_eq!(
+            client.try_publish_trace_signed_with_manifest(&agent, &NO_MARKET, &action, &hash, &uri, &pk, &signature, &2),
+            Err(Ok(Error::ManifestChanged)),
+        );
+        let id = client.publish_trace_signed_with_manifest(&agent, &NO_MARKET, &action, &hash, &uri, &pk, &signature, &1);
+        let record = client.trace_manifest(&id).unwrap();
+        assert_eq!(record.version, 1);
+        assert_eq!(record.hash, manifest_hash);
     }
 
     #[test]
