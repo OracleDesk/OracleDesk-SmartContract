@@ -1233,12 +1233,9 @@ fn timelock_executes_collect_market_fees_and_returns_the_non_unit_value() {
     assert_eq!(results.len(), 1);
     let collected = i128::try_from_val(&w.env, &results.get(0).unwrap()).unwrap();
     assert!(collected > 0, "market-core trade fees must flow through the timelock");
-    let emitted_result = w.env.events().all().into_iter().find_map(|(contract, topics, data)| {
-        if contract != w.timelock_id || topics.get(0) != Some(Symbol::new(&w.env, "CallExecuted").into_val(&w.env)) {
-            return None;
-        }
-        i128::try_from_val(&w.env, &data).ok()
-    });
+    let emitted_result = w.env.events().all().events().iter().find(|event| {
+        event.contract_id == &w.timelock_id && event.topics[0] == Symbol::new(&w.env, "CallExecuted")
+    }).and_then(|event| i128::try_from_val(&w.env, &event.data).ok());
     assert_eq!(emitted_result, Some(collected), "CallExecuted must emit the non-unit return value");
 }
 
