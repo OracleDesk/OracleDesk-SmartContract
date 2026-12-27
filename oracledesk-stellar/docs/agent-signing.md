@@ -154,3 +154,16 @@ Golden vectors for both versions and every outcome live in
 `golden_attestation_message_and_signature_v2` (Rust) and
 `agents/core/attestation.test.ts`.
 
+
+
+## Engine manifest binding (#347)
+
+Reasoning trace v3 adds a required `manifest` object:
+
+```json
+{"schemaVersion":3,"manifest":{"version":1,"hash":"<64 lowercase hex characters>"}}
+```
+
+The manifest JSON is stored off-chain; only its SHA-256 digest, URI and monotonically increasing version are committed to reasoning-registry. The digest is domain-separated with `oracledesk.manifest.v1` before canonical JSON bytes. A trace is valid only when its v3 claim matches the `trace_manifest(trace_id)` record exactly on both version and digest. The URI is a retrieval hint, not an integrity authority; the digest is authoritative.
+
+The trace signature format predates v3 and does not sign the manifest field independently. The manifest is instead bound by the trace content hash plus the registry per-trace manifest record. Consumers must fail closed if either side is missing or disagrees. v1 and v2 trace encodings and hashes are unchanged.

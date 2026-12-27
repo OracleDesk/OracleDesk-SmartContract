@@ -4,6 +4,8 @@ Sells access to agent reasoning traces through x402 (verify → settle →
 deliver), backed by a durable payment ledger. Architecture, payment states and
 reconciliation: [`docs/architecture.md`](../docs/architecture.md#x402-payment-preparation-settlement-and-replay).
 
+Buyer-authenticated payment status (interrupted-purchase recovery): [`docs/x402-api.md`](docs/x402-api.md).
+
 ```bash
 cd oracledesk-stellar/x402
 npm ci && npm run build && npm test
@@ -56,6 +58,7 @@ works). It is not reachable through the public API port. Without
 | `x402_gateway_duration_seconds` | histogram | `gateway` (position in `IPFS_GATEWAY_URLS`, from 0), `outcome` = `ok\|http\|timeout\|too_large\|mismatch` |
 | `x402_ledger_transitions_total` | counter | `from` (the allowed source states, comma-joined), `to` |
 | `x402_ledger_entries` | gauge | `state` (every `PaymentState`), sampled from the ledger on scrape |
+| `x402_entitlement_total` | counter | `outcome` = `ok` or any `EntitlementFailure` reason |
 | `x402_errors_total` | counter | `kind` (the error codes below) |
 | `process_*`, `nodejs_*` | prom-client defaults | none |
 
@@ -177,6 +180,76 @@ Put the output in `X402_RECEIPT_KEYS` (or a file named by
 Buyers verify offline with `verifyReceipt(receipt, await fetchKeySet(origin))`
 from `verify-client.ts` (browser-safe). Golden vectors:
 `docs/vectors/x402-receipt-v1.json`, regenerated with `npx tsx receipt-vectors.ts`.
+
+## Local paid flow (#481)
+
+`stellar:local` exists only for the hermetic quickstart E2E
+(`scripts/e2e-local.sh`). It is refused when `NODE_ENV=production`.
+
+| Variable | Meaning |
+| --- | --- |
+| `X402_LOCAL_NETWORK=1` | Enables the `stellar:local` payment network |
+| `LOCAL_SERVER_STELLAR_ADDRESS` | `payTo` address that receives trace payments |
+| `LOCAL_FACILITATOR_URL` | Facilitator base URL (see `test/local-facilitator.ts`) |
+| `X402_PRICE_ASSET` | SAC contract id the price is denominated in; the requirement then carries `{ amount, asset }` in stroops instead of a decimal `price` |
+| `STELLAR_LOCAL_RPC_URL` | Soroban RPC used to build the local facilitator |
+
+`test/local-facilitator.ts` is a real facilitator for this network: `/verify`
+decodes the signed SAC `transfer` and simulates it, `/settle` wraps the
+buyer's transaction in a fee-bump paid by `LOCAL_FACILITATOR_SECRET` and
+returns the sealed hash. The buyer side is `scripts/e2e/x402-buy.ts`.
+
+## Entitlement tokens (#535)
+
+Daily-pass holders receive a short-lived EdDSA JWS from the Backend
+(`POST /traces/:id/unlock`) and present it in `X-OracleDesk-Entitlement`
+instead of paying again. The x402 route verifies the token against a JWKS
+published by the Backend and serves the trace through the same verified-load
+and verdict path as a paid delivery — no payment ledger or facilitator call.
+
+**Flow:**
+
+1. The token is split into three base64url parts; anything else is `malformed`.
+2. The header `alg` is checked first. Only `EdDSA` is accepted; `HS256`, `none`
+   and anything else return `alg_not_allowed` before any key lookup.
+3. The `kid` is resolved from the JWKS cache (`X402_ENTITLEMENT_JWKS_URL`). On
+   a cache miss the JWKS is re-fetched at most once per 30 s. A failed or
+   malformed fetch never poisons the cache.
+4. The signature is verified with `node:crypto` `verify(null, ...)`.
+5. `exp` / `nbf` with `X402_ENTITLEMENT_CLOCK_SKEW_SECS` (default 30 s), then
+   `iss`, `aud`, and `onChainTraceId` are checked. A `null` `onChainTraceId`
+   gives `no_onchain_trace`; a different value gives `wrong_trace`.
+6. Revocation is read from `entitlement:revoked:<jti>` in the shared store. Any
+   store error refuses the request (`revocation_unavailable`).
+7. Per-`jti` uses are counted with `X402_ENTITLEMENT_MAX_USES` (default 5).
+
+A refused entitlement returns `401` (or `503` for `revocation_unavailable` /
+`jwks_unavailable` with `Retry-After: 5`) and **never** falls back to a 402
+charge. If both `X-OracleDesk-Entitlement` and a payment header are present,
+the payment path runs and the entitlement is ignored.
+
+Entitled responses carry `X-OracleDesk-Access: entitlement` and no
+`PAYMENT-RESPONSE` or receipt.
+
+**Production requirement:** `X402_STORE=redis` is required when entitlements
+are enabled (`X402_ENTITLEMENT_JWKS_URL` is set) in `NODE_ENV=production`,
+because the memory store cannot see Backend revocations.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `X402_ENTITLEMENT_JWKS_URL` | unset (disabled) | JWKS endpoint, must be `https:` in prod |
+| `X402_ENTITLEMENT_AUDIENCE` | `oracledesk-x402` | Required `aud` claim |
+| `X402_ENTITLEMENT_ISSUER` | `oracledesk-backend` | Required `iss` claim |
+| `X402_ENTITLEMENT_JWKS_TTL_SECS` | `300` | Cache TTL for JWKS response |
+| `X402_ENTITLEMENT_MAX_USES` | `5` | Max deliveries per `jti` |
+| `X402_ENTITLEMENT_CLOCK_SKEW_SECS` | `30` | Clock tolerance for `exp`/`nbf` |
+
+**Error reasons** (returned as `reason` in the JSON error body):
+
+`malformed`, `alg_not_allowed`, `unknown_kid`, `bad_signature`, `expired`,
+`not_yet_valid`, `wrong_issuer`, `wrong_audience`, `wrong_trace`,
+`no_onchain_trace`, `revoked`, `revocation_unavailable`, `uses_exhausted`,
+`jwks_unavailable`.
 
 ## Multiple instances (#343)
 

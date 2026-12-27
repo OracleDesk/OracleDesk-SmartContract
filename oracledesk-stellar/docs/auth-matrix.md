@@ -69,6 +69,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `resolver` | `finalize_signers_for` | Signer | Caller |
 | `resolver` | `fund_bounty` | Signer | Caller |
 | `resolver` | `reclaim_bounty` | Signer | Caller |
+| `resolver` | `bounty_pool` | View | spec-verified pure read |
+| `resolver` | `bounty_share` | View | spec-verified pure read |
 | `resolver` | `register_hybrid_v2_spec` | View | spec-verified pure read |
 | `resolver` | `resolution_role` | View | spec-verified pure read |
 | `resolver` | `resolve_price_for` | Signer | Caller |
@@ -161,6 +163,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `cancel_withdraw` | Signer | Holder |
 | `treasury` | `core_accounting_initialized` | View | spec-verified pure read |
 | `treasury` | `core_status` | View | spec-verified pure read |
+| `treasury` | `data_budget` | View | spec-verified pure read |
+| `treasury` | `data_spend_usage` | View | spec-verified pure read |
 | `treasury` | `estimated_unlock` | View | spec-verified pure read |
 | `treasury` | `execute_data_budget` | Permissionless | executable only after the pending-config timelock |
 | `treasury` | `exit_to_successor` | Signer | Holder |
@@ -169,6 +173,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `known_cores` | View | spec-verified pure read |
 | `treasury` | `market_pnl_on` | View | spec-verified pure read |
 | `treasury` | `migrate_idle` | Signer | Admin |
+| `treasury` | `migration_carried` | View | spec-verified pure read |
 | `treasury` | `migration_state` | View | spec-verified pure read |
 | `treasury` | `migration_version` | View | spec-verified pure read |
 | `treasury` | `predecessor` | View | spec-verified pure read |
@@ -187,7 +192,6 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `transfer_shares` | Signer | Holder |
 | `treasury` | `transfer_ticket` | Signer | Holder |
 | `treasury` | `unattributed_net` | View | spec-verified pure read |
-| `treasury` | `withdraw` | Signer | Admin |
 | `treasury` | `__constructor` | Permissionless | deployment only |
 | `treasury` | `get_config` | View | spec-verified pure read |
 | `treasury` | `get_global` | View | spec-verified pure read |
@@ -237,6 +241,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `execute_agent` | Permissionless | delayed admin proposal is the authority |
 | `treasury` | `cancel_agent` | Signer | Admin |
 | `treasury` | `remove_agent` | Signer | Admin |
+| `treasury` | `reclaim_agent_slot` | Signer | Admin |
 | `treasury` | `agent_halt` | Signer | Agent |
 | `treasury` | `get_agent` | View | spec-verified pure read |
 | `treasury` | `pending_agent` | View | spec-verified pure read |
@@ -281,6 +286,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `claim_withdraw` | Permissionless | pays a previously queued ticket; no admin discretion |
 | `treasury` | `emergency_withdraw` | Signer | Holder |
 | `treasury` | `trace_policy` | View | spec-verified pure read |
+| `treasury` | `trace_registry` | View | spec-verified pure read |
 | `treasury` | `propose_trace_policy` | Signer | Admin |
 | `treasury` | `execute_trace_policy` | Permissionless | delayed admin proposal is the authority |
 | `treasury` | `cancel_trace_policy` | Signer | Admin |
@@ -310,18 +316,16 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `treasury` | `window_pnl` | View | spec-verified pure read |
 | `treasury` | `drawdown_status` | View | spec-verified pure read |
 | `treasury` | `acknowledge_drawdown` | Signer | Admin |
-| `treasury` | `reset_pnl_window` | Signer | Admin |
-| `treasury` | `set_drawdown_config` | Signer | Admin |
 | `treasury` | `get_creation_policy` | View | spec-verified pure read |
 | `treasury` | `creation_usage` | View | spec-verified pure read |
 | `treasury` | `set_creation_policy` | Signer | Admin |
-| `treasury` | `set_yield_venue` | Signer | Admin |
-| `treasury` | `allocate_to_yield` | Signer | Admin |
 | `treasury` | `recall_from_yield` | Signer | Admin |
 | `treasury` | `disable_yield` | Signer | Admin |
 | `treasury` | `set_successor` | Signer | Admin |
 | `treasury` | `migrate_markets` | Signer | Admin, Agent |
 | `treasury` | `unwind_sell` | Signer | Agent |
+| `treasury` | `migrate_epochs` | Permissionless | moves epoch records between storage types; content unchanged |
+| `treasury` | `epoch_migration_status` | View | spec-verified pure read |
 | `reasoning-registry` | `action_grace` | View | spec-verified pure read |
 | `reasoning-registry` | `agent_chain_trace_at` | View | spec-verified pure read |
 | `reasoning-registry` | `extend_agent` | Permissionless | anyone may pay to extend an agent entry |
@@ -348,6 +352,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `reasoning-registry` | `get_agent` | View | spec-verified pure read |
 | `reasoning-registry` | `publish_trace` | Signer | Agent |
 | `reasoning-registry` | `publish_chained_trace` | Signer | Agent |
+| `reasoning-registry` | `publish_decision_trace` | Signer | Agent |
+| `reasoning-registry` | `publish_chained_decision_trace` | Signer | Agent |
 | `reasoning-registry` | `agent_chain_head` | View | spec-verified pure read |
 | `reasoning-registry` | `agent_trace_at` | View | spec-verified pure read |
 | `reasoning-registry` | `get_trace_link` | View | spec-verified pure read |
@@ -356,6 +362,7 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `reasoning-registry` | `unregister_consumer` | Signer | Admin |
 | `reasoning-registry` | `is_consumer` | View | spec-verified pure read |
 | `reasoning-registry` | `consume_trace` | Signer | Consumer |
+| `reasoning-registry` | `consume_trace_for` | Signer | Consumer |
 | `reasoning-registry` | `is_consumed` | View | spec-verified pure read |
 | `reasoning-registry` | `verify_commitment` | View | spec-verified pure read |
 | `reasoning-registry` | `get_trace` | View | spec-verified pure read |
@@ -403,6 +410,21 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `reasoning-registry` | `affected_traces` | View | spec-verified pure read |
 | `reasoning-registry` | `key_bind_message` | View | spec-verified pure read |
 | `reasoning-registry` | `trace_attestation_message` | View | spec-verified pure read |
+| `reasoning-registry` | `commit_trace` | Signer | Agent |
+| `reasoning-registry` | `commit_chained_trace` | Signer | Agent |
+| `reasoning-registry` | `reveal_trace` | Signer | Agent |
+| `reasoning-registry` | `reveal_chained_trace` | Signer | Agent |
+| `reasoning-registry` | `get_trace_commit` | View | spec-verified pure read |
+| `reasoning-registry` | `agent_missed_reveal_count` | View | spec-verified pure read |
+| `reasoning-registry` | `mark_reveal_missed` | Permissionless | deadline facts are on-chain |
+| `reasoning-registry` | `set_missed_reveal_limit` | Signer | Admin |
+| `reasoning-registry` | `missed_reveal_limit` | View | spec-verified pure read |
+| `reasoning-registry` | `forgive_missed_reveals` | Signer | Admin |
+| `reasoning-registry` | `is_trace_revealed_late` | View | spec-verified pure read |
+| `reasoning-registry` | `is_commit_chained` | View | spec-verified pure read |
+| `reasoning-registry` | `trace_flag_window` | View | spec-verified pure read |
+| `reasoning-registry` | `trace_availability_flags` | View | spec-verified pure read |
+| `reasoning-registry` | `get_availability_flag` | View | spec-verified pure read |
 | `router` | `__constructor` | Permissionless | deployment only |
 | `router` | `create_and_reveal` | Signer | Creator |
 | `router` | `agent_create_and_reveal` | Signer | Agent |

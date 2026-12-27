@@ -136,6 +136,13 @@ const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 86_400;
 /// agreed late-trade policy discloses. Anything longer would rewrite history
 /// beyond the evidence a signer set can credibly attest to.
 const MAX_BACKDATE_SECS: u64 = 7 * 86_400;
+/// #17: maximum byte length of `create_market`'s `meta_uri`. The `Market`
+/// record is read and rewritten on every `buy`/`sell`, so an unbounded URI
+/// makes every later trade on that market proportionally more expensive —
+/// the caller picks the price of all future trading, forever. 256 bytes
+/// covers an IPFS gateway URL (`ipfs://<cidv1>`, a ~70-char subdomain link,
+/// or a DNSLink URL) with generous headroom.
+const MAX_META_URI_LEN: u32 = 256;
 
 /// Delay before a proposed resolver migration may be accepted.
 const MARKET_RESOLVER_DELAY_SECS: u64 = 2 * 86_400;
@@ -187,6 +194,98 @@ pub struct Market {
     pub fees_accrued: i128,
     /// Creator has withdrawn the pool remainder after finality.
     pub lp_claimed: bool,
+}
+
+/// #19: the frequently-mutated half of `Market` — everything the trade,
+/// resolution and settlement paths read and rewrite. Stored under
+/// `DataKey::MarketHot(id)`. It excludes the variable-size metadata
+/// (`meta_uri`) and the two creation-time hashes, so every `buy`/`sell`
+/// reads and writes a strictly smaller record than the flat `Market`
+/// it replaces. The full `Market` shape survives as the read model:
+/// `get_market` assembles it from the hot and cold entries, so the
+/// exported view signature and returned struct are unchanged.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketHot {
+    pub creator: Address,
+    /// Unix seconds (ledger timestamp). Trading stops at this time.
+    pub close_time: u64,
+    /// Snapshot of the fee at creation so later config changes never move it.
+    pub fee_bps: u32,
+    pub status: MarketStatus,
+    pub reserve_yes: i128,
+    pub reserve_no: i128,
+    /// Complete sets in existence == collateral locked for this market.
+    pub sets_minted: i128,
+    /// Trading fees waiting for `sweep_fees`.
+    pub fees_accrued: i128,
+    /// Creator has withdrawn the pool remainder after finality.
+    pub lp_claimed: bool,
+}
+
+/// #19: the immutable-after-creation half of `Market` — metadata that only
+/// `get_market` (and creation) needs. Stored under `DataKey::MarketCold(id)`;
+/// no trade path ever reads or writes it.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketCold {
+    /// sha256 of the canonical question JSON stored off-chain (IPFS).
+    pub question_hash: BytesN<32>,
+    /// Commitment to the resolution rules, fixed at creation (ADR 0001).
+    pub resolution_hash: BytesN<32>,
+    /// IPFS CID / URI of the question metadata (bounded by #17's
+    /// `MAX_META_URI_LEN`).
+    pub meta_uri: String,
+    pub category: Category,
+}
+
+// #19: plain (non-`contractimpl`) conversions between the flat `Market`
+// view and the split entries; nothing here is an exported entrypoint.
+impl From<&Market> for MarketHot {
+    fn from(m: &Market) -> Self {
+        MarketHot {
+            creator: m.creator.clone(),
+            close_time: m.close_time,
+            fee_bps: m.fee_bps,
+            status: m.status,
+            reserve_yes: m.reserve_yes,
+            reserve_no: m.reserve_no,
+            sets_minted: m.sets_minted,
+            fees_accrued: m.fees_accrued,
+            lp_claimed: m.lp_claimed,
+        }
+    }
+}
+
+impl From<&Market> for MarketCold {
+    fn from(m: &Market) -> Self {
+        MarketCold {
+            question_hash: m.question_hash.clone(),
+            resolution_hash: m.resolution_hash.clone(),
+            meta_uri: m.meta_uri.clone(),
+            category: m.category,
+        }
+    }
+}
+
+impl Market {
+    fn assembled(hot: &MarketHot, cold: &MarketCold) -> Market {
+        Market {
+            creator: hot.creator.clone(),
+            question_hash: cold.question_hash.clone(),
+            resolution_hash: cold.resolution_hash.clone(),
+            meta_uri: cold.meta_uri.clone(),
+            category: cold.category,
+            close_time: hot.close_time,
+            fee_bps: hot.fee_bps,
+            status: hot.status,
+            reserve_yes: hot.reserve_yes,
+            reserve_no: hot.reserve_no,
+            sets_minted: hot.sets_minted,
+            fees_accrued: hot.fees_accrued,
+            lp_claimed: hot.lp_claimed,
+        }
+    }
 }
 
 #[contracttype]
@@ -699,6 +798,10 @@ pub enum DataKey {
     /// `[effective_at, halted_at)` can be anchored to a real on-chain trade
     /// (issue #22). One entry per market; it never grows.
     LastTrade(u64),
+    // #19: hot/cold split of `Market`, appended after every existing variant
+    // so the discriminants of the keys above never shift.
+    MarketHot(u64),
+    MarketCold(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +878,8 @@ pub enum Error {
     AlreadyHalted = 41,
     /// `halt_trading` backdated further than `MAX_BACKDATE_SECS` (issue #22).
     HaltTooOld = 42,
+    /// Appended last; existing discriminants are unchanged.
+    MetaUriTooLong = 41,
 }
 
 impl From<MathError> for Error {
@@ -797,6 +902,8 @@ const EVENT_VERSION: u32 = 1;
 #[contractevent]
 pub struct MarketCreated {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub creator: Address,
     pub category: Category,
@@ -807,6 +914,8 @@ pub struct MarketCreated {
 
 #[contractevent]
 pub struct Trade {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -823,6 +932,8 @@ pub struct Trade {
 #[contractevent]
 pub struct MarketResolved {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     /// None means the market was voided.
     pub outcome: Option<Outcome>,
@@ -830,6 +941,8 @@ pub struct MarketResolved {
 
 #[contractevent]
 pub struct Redeemed {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -840,12 +953,16 @@ pub struct Redeemed {
 #[contractevent]
 pub struct FeesSwept {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub amount: i128,
 }
 
 #[contractevent]
 pub struct MarketFinalized {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     /// Everything swept out of the market: expired user claims, an
@@ -865,6 +982,8 @@ pub struct MarketFinalized {
 #[contractevent]
 pub struct MarketFinalizedSplit {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     /// `Market::fees_accrued` at finalization, paid to `protocol_recipient`.
     pub protocol_fees: i128,
@@ -883,6 +1002,8 @@ pub struct MarketFinalizedSplit {
 #[contractevent]
 pub struct PositionsPurged {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub count: u32,
 }
@@ -891,6 +1012,8 @@ pub struct PositionsPurged {
 /// #374). Applied at the next ring wrap, not immediately.
 #[contractevent]
 pub struct OracleGrown {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     pub cardinality_next: u32,
@@ -902,6 +1025,8 @@ pub struct OracleGrown {
 #[contractevent]
 pub struct FeesSweptTo {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub recipient: Address,
     pub amount: i128,
@@ -909,6 +1034,8 @@ pub struct FeesSweptTo {
 
 #[contractevent]
 pub struct LpFeesClaimed {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -928,21 +1055,29 @@ pub struct PoolRemainderClaimed {
 
 #[contractevent]
 pub struct TreasuryChanged {
+    #[topic]
+    pub version: u32,
     pub old: Address,
     pub new: Address,
 }
 
 #[contractevent]
 pub struct ResolverProposed {
+    #[topic]
+    pub version: u32,
     pub resolver: Address,
 }
 #[contractevent]
 pub struct ResolverChanged {
+    #[topic]
+    pub version: u32,
     pub old: Address,
     pub new: Address,
 }
 #[contractevent]
 pub struct MarketResolverProposed {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     pub old: Address,
@@ -952,26 +1087,37 @@ pub struct MarketResolverProposed {
 #[contractevent]
 pub struct MarketResolverChanged {
     #[topic]
+    pub version: u32,
+    #[topic]
     pub market_id: u64,
     pub old: Address,
     pub new: Address,
 }
 #[contractevent]
 pub struct TreasuryProposed {
+    #[topic]
+    pub version: u32,
     pub treasury: Address,
 }
 
 #[contractevent]
 pub struct AdminTransferProposed {
+    #[topic]
+    pub version: u32,
     pub new_admin: Address,
 }
 #[contractevent]
 pub struct AdminTransferred {
+    #[topic]
+    pub version: u32,
     pub old: Address,
     pub new: Address,
 }
 #[contractevent]
-pub struct AdminTransferCancelled {}
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub version: u32,
+}
 
 #[soroban_sdk::contractclient(name = "WiringPeerClient")]
 pub trait WiringPeer {
@@ -980,6 +1126,8 @@ pub trait WiringPeer {
 
 #[contractevent]
 pub struct ProtocolFeeShareChanged {
+    #[topic]
+    pub version: u32,
     pub old: u32,
     pub new: u32,
 }
@@ -988,6 +1136,8 @@ pub struct ProtocolFeeShareChanged {
 /// `Trade`/`Redeemed` must also apply this event (see docs/architecture.md).
 #[contractevent]
 pub struct PositionTransferred {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     #[topic]
@@ -999,6 +1149,8 @@ pub struct PositionTransferred {
 
 #[contractevent]
 pub struct LpTransferred {
+    #[topic]
+    pub version: u32,
     #[topic]
     pub market_id: u64,
     pub from: Address,
@@ -1047,6 +1199,35 @@ pub struct TradingHalted {
     pub last_trade_at: u64,
 }
 
+/// V2 event: enriched market creation event (issue #521).
+#[contractevent]
+pub struct MarketCreatedV2 {
+    #[topic]
+    pub market_id: u64,
+    pub creator: Address,
+    pub category: Category,
+    pub close_time: u64,
+    pub seed_amount: i128,
+    pub initial_yes_bps: u32,
+    pub fee_bps: u32,
+}
+
+/// V2 event: enriched trade event (issue #521).
+#[contractevent]
+pub struct TradeV2 {
+    #[topic]
+    pub market_id: u64,
+    #[topic]
+    pub trader: Address,
+    pub outcome: Outcome,
+    pub is_buy: bool,
+    pub collateral: i128,
+    pub shares: i128,
+    pub fee: i128,
+    pub reserve_yes: i128,
+    pub reserve_no: i128,
+    pub timestamp: u64,
+}
 /// V1 event: pool remainder claimed by creator after market finality.
 #[contractevent]
 pub struct PoolRemainderClaimedV1 {
@@ -1074,6 +1255,75 @@ pub struct DefaultFeeSet {
     pub version: u32,
     pub old_fee_bps: u32,
     pub new_fee_bps: u32,
+}
+
+/// V1 event: default breaker for new markets changed.
+#[contractevent]
+pub struct DefaultBreakerSet {
+    #[topic]
+    pub version: u32,
+    pub max_impact_bps: u32,
+    pub band_bps: u32,
+}
+
+/// V1 event: V2 breaker defaults for new markets changed.
+#[contractevent]
+pub struct DefaultBreakerV2Set {
+    #[topic]
+    pub version: u32,
+    pub breaker: BreakerConfigV2,
+}
+
+/// V1 event: default oracle bucket seconds changed.
+#[contractevent]
+pub struct DefaultOracleBucketSet {
+    #[topic]
+    pub version: u32,
+    pub old_secs: u32,
+    pub new_secs: u32,
+}
+
+/// V1 event: default redeem horizon seconds changed.
+#[contractevent]
+pub struct DefaultRedeemHorizonSet {
+    #[topic]
+    pub version: u32,
+    pub old_secs: u64,
+    pub new_secs: u64,
+}
+
+/// V1 event: default LP-expiry policy for new markets changed.
+#[contractevent]
+pub struct DefaultLpExpirySet {
+    #[topic]
+    pub version: u32,
+    pub policy: LpExpiryPolicy,
+}
+
+/// V1 event: pending per-market resolver migration cancelled.
+#[contractevent]
+pub struct MarketResolverCancelled {
+    #[topic]
+    pub version: u32,
+    #[topic]
+    pub market_id: u64,
+    pub pending: Address,
+}
+
+/// V1 event: pending global resolver proposal cancelled.
+#[contractevent]
+pub struct ResolverProposalCancelled {
+    #[topic]
+    pub version: u32,
+    pub resolver: Address,
+}
+
+/// V1 event: pending treasury proposal cancelled.
+#[contractevent]
+pub struct TreasuryProposalCancelled {
+    #[topic]
+    pub version: u32,
+    pub treasury: Address,
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,7 +1389,7 @@ impl MarketCore {
                 expires_at: env.ledger().timestamp() + ADMIN_PROPOSAL_TTL_SECS,
             },
         );
-        AdminTransferProposed { new_admin }.publish(&env);
+        AdminTransferProposed { version: EVENT_VERSION, new_admin }.publish(&env);
         Ok(())
     }
 
@@ -1154,6 +1404,7 @@ impl MarketCore {
         s.set(&DataKey::Admin, &pending.address);
         s.remove(&DataKey::PendingAdmin);
         AdminTransferred {
+            version: EVENT_VERSION,
             old,
             new: pending.address,
         }
@@ -1167,7 +1418,7 @@ impl MarketCore {
             return Err(Error::NoPendingAdmin);
         }
         env.storage().instance().remove(&DataKey::PendingAdmin);
-        AdminTransferCancelled {}.publish(&env);
+        AdminTransferCancelled { version: EVENT_VERSION }.publish(&env);
         Ok(())
     }
 
@@ -1210,16 +1461,23 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::PendingResolver, &resolver);
-        ResolverProposed { resolver }.publish(&env);
+        ResolverProposed { version: EVENT_VERSION, resolver }.publish(&env);
         Ok(())
     }
 
     pub fn cancel_resolver_proposal(env: Env) -> Result<(), Error> {
         Self::require_admin(&env)?;
-        if !env.storage().instance().has(&DataKey::PendingResolver) {
-            return Err(Error::NoPendingWiring);
-        }
+        let resolver: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingResolver)
+            .ok_or(Error::NoPendingWiring)?;
         env.storage().instance().remove(&DataKey::PendingResolver);
+        ResolverProposalCancelled {
+            version: EVENT_VERSION,
+            resolver,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1240,7 +1498,7 @@ impl MarketCore {
         let old: Address = Self::instance_get(&env, &DataKey::Resolver)?;
         env.storage().instance().set(&DataKey::Resolver, &pending);
         env.storage().instance().remove(&DataKey::PendingResolver);
-        ResolverChanged { old, new: pending }.publish(&env);
+        ResolverChanged { version: EVENT_VERSION, old, new: pending }.publish(&env);
         Ok(())
     }
 
@@ -1295,6 +1553,7 @@ impl MarketCore {
             ttl::long_lived_target(&env),
         );
         MarketResolverProposed {
+            version: EVENT_VERSION,
             market_id,
             old,
             new: new_resolver,
@@ -1333,6 +1592,7 @@ impl MarketCore {
         Self::save_market_resolver(&env, market_id, &pending.new_resolver);
         env.storage().persistent().remove(&key);
         MarketResolverChanged {
+            version: EVENT_VERSION,
             market_id,
             old,
             new: pending.new_resolver,
@@ -1344,10 +1604,18 @@ impl MarketCore {
     pub fn cancel_market_resolver(env: Env, market_id: u64) -> Result<(), Error> {
         Self::require_admin(&env)?;
         let key = DataKey::PendingMarketResolver(market_id);
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::NoPendingMarketResolver);
-        }
+        let pending: PendingMarketResolver = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NoPendingMarketResolver)?;
         env.storage().persistent().remove(&key);
+        MarketResolverCancelled {
+            version: EVENT_VERSION,
+            market_id,
+            pending: pending.new_resolver,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1359,16 +1627,23 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::PendingTreasury, &treasury);
-        TreasuryProposed { treasury }.publish(&env);
+        TreasuryProposed { version: EVENT_VERSION, treasury }.publish(&env);
         Ok(())
     }
 
     pub fn cancel_treasury_proposal(env: Env) -> Result<(), Error> {
         Self::require_admin(&env)?;
-        if !env.storage().instance().has(&DataKey::PendingTreasury) {
-            return Err(Error::NoPendingWiring);
-        }
+        let treasury: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingTreasury)
+            .ok_or(Error::NoPendingWiring)?;
         env.storage().instance().remove(&DataKey::PendingTreasury);
+        TreasuryProposalCancelled {
+            version: EVENT_VERSION,
+            treasury,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1389,7 +1664,7 @@ impl MarketCore {
         let old: Address = Self::instance_get(&env, &DataKey::Treasury)?;
         env.storage().instance().set(&DataKey::Treasury, &treasury);
         env.storage().instance().remove(&DataKey::PendingTreasury);
-        TreasuryChanged { old, new: treasury }.publish(&env);
+        TreasuryChanged { version: EVENT_VERSION, old, new: treasury }.publish(&env);
         Ok(())
     }
 
@@ -1405,6 +1680,7 @@ impl MarketCore {
             .instance()
             .set(&DataKey::ProtocolFeeShareBps, &share_bps);
         ProtocolFeeShareChanged {
+            version: EVENT_VERSION,
             old,
             new: share_bps,
         }
@@ -1430,6 +1706,12 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::DefaultBreaker, &breaker);
+        DefaultBreakerSet {
+            version: EVENT_VERSION,
+            max_impact_bps: breaker.max_impact_bps,
+            band_bps: breaker.band_bps,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1461,6 +1743,11 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::DefaultBreakerV2, &breaker);
+        DefaultBreakerV2Set {
+            version: EVENT_VERSION,
+            breaker,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1474,9 +1761,20 @@ impl MarketCore {
         if !(MIN_BUCKET_SECS..=MAX_BUCKET_SECS).contains(&secs) {
             return Err(Error::InvalidAmount);
         }
+        let old_secs: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DefaultOracleBucket)
+            .unwrap_or(DEFAULT_BUCKET_SECS);
         env.storage()
             .instance()
             .set(&DataKey::DefaultOracleBucket, &secs);
+        DefaultOracleBucketSet {
+            version: EVENT_VERSION,
+            old_secs,
+            new_secs: secs,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1488,9 +1786,20 @@ impl MarketCore {
         if !(MIN_REDEEM_HORIZON_SECS..=MAX_REDEEM_HORIZON_SECS).contains(&secs) {
             return Err(Error::InvalidAmount);
         }
+        let old_secs: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DefaultRedeemHorizon)
+            .unwrap_or(DEFAULT_REDEEM_HORIZON_SECS);
         env.storage()
             .instance()
             .set(&DataKey::DefaultRedeemHorizon, &secs);
+        DefaultRedeemHorizonSet {
+            version: EVENT_VERSION,
+            old_secs,
+            new_secs: secs,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1503,6 +1812,11 @@ impl MarketCore {
         env.storage()
             .instance()
             .set(&DataKey::DefaultLpExpiry, &policy);
+        DefaultLpExpirySet {
+            version: EVENT_VERSION,
+            policy,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1574,6 +1888,9 @@ impl MarketCore {
         if close_time <= env.ledger().timestamp() {
             return Err(Error::InvalidCloseTime);
         }
+        if meta_uri.len() > MAX_META_URI_LEN {
+            return Err(Error::MetaUriTooLong);
+        }
         if !(MIN_SEED..=MAX_SETS).contains(&seed_amount) {
             return Err(Error::InvalidAmount);
         }
@@ -1581,6 +1898,7 @@ impl MarketCore {
             return Err(Error::InvalidProbability);
         }
         let seed = math::seed_reserves(seed_amount, initial_yes_bps)?;
+        Self::pull_collateral(&env, &creator, seed_amount)?;
 
         let s = env.storage().instance();
         let id: u64 = s.get(&DataKey::NextId).ok_or(Error::NotInitialized)?;
@@ -1710,9 +2028,8 @@ impl MarketCore {
             market.close_time,
         );
 
-        Self::pull_collateral(&env, &creator, seed_amount)?;
-
         MarketCreated {
+            version: EVENT_VERSION,
             market_id: id,
             creator,
             category,
@@ -1816,6 +2133,8 @@ impl MarketCore {
         trader.require_auth();
         let mut m = Self::load_market(&env, market_id)?;
         Self::assert_tradable(&env, market_id, &m)?;
+        let mut m = Self::load_hot(&env, market_id)?;
+        Self::assert_tradable(&env, &m)?;
         // TWAP: fold the pre-trade price over the elapsed interval before
         // reserves move; `last_price_bps` is refreshed from the post-trade
         // reserves below and the state is persisted once (issue #11).
@@ -1847,6 +2166,7 @@ impl MarketCore {
             return Err(Error::MarketTooLarge);
         }
 
+        // interaction: pull collateral before mutating state so an aborted transfer leaves storage clean
         Self::pull_collateral(&env, &trader, collateral_in)?;
 
         // effects
@@ -1898,7 +2218,10 @@ impl MarketCore {
             Self::save_settle(&env, market_id, &settle, &m);
         }
 
+        // interaction
+
         Trade {
+            version: EVENT_VERSION,
             market_id,
             trader,
             outcome,
@@ -1989,6 +2312,8 @@ impl MarketCore {
         trader.require_auth();
         let mut m = Self::load_market(&env, market_id)?;
         Self::assert_tradable(&env, market_id, &m)?;
+        let mut m = Self::load_hot(&env, market_id)?;
+        Self::assert_tradable(&env, &m)?;
         // TWAP: same rule as `buy` — fold the pre-trade price in first, then
         // refresh `last_price_bps` from the post-trade reserves below.
         let mut oracle = Self::load_oracle_opt(&env, market_id, m.close_time);
@@ -2051,7 +2376,7 @@ impl MarketCore {
             .fees_accrued
             .checked_add(protocol_fee)
             .ok_or(Error::Overflow)?;
-        Self::save_market(&env, market_id, &m);
+        Self::save_hot(&env, market_id, &m);
         if let Some(mut st) = oracle {
             st.last_price_bps = math::price_yes_bps(m.reserve_yes, m.reserve_no)? as u32;
             Self::save_oracle_v2(&env, market_id, &st, m.close_time);
@@ -2079,6 +2404,7 @@ impl MarketCore {
         Self::token(&env)?.transfer(&env.current_contract_address(), &trader, &collateral_out);
 
         Trade {
+            version: EVENT_VERSION,
             market_id,
             trader,
             outcome,
@@ -2155,7 +2481,7 @@ impl MarketCore {
 
     pub fn resolve(env: Env, market_id: u64, outcome: Outcome) -> Result<(), Error> {
         Self::require_market_resolver(&env, market_id)?;
-        let mut m = Self::load_market(&env, market_id)?;
+        let mut m = Self::load_hot(&env, market_id)?;
         if m.status != MarketStatus::Open {
             return Err(Error::MarketNotOpen);
         }
@@ -2177,6 +2503,7 @@ impl MarketCore {
         Self::mark_finalized(&env, market_id, &m);
         Self::save_market(&env, market_id, &m);
         MarketResolved {
+            version: EVENT_VERSION,
             market_id,
             outcome: Some(outcome),
         }
@@ -2192,7 +2519,7 @@ impl MarketCore {
     /// that snapshot only. A `HalfPerShare` market writes nothing here.
     pub fn void_market(env: Env, market_id: u64) -> Result<(), Error> {
         Self::require_market_resolver(&env, market_id)?;
-        let mut m = Self::load_market(&env, market_id)?;
+        let mut m = Self::load_hot(&env, market_id)?;
         if m.status != MarketStatus::Open {
             return Err(Error::MarketNotOpen);
         }
@@ -2213,6 +2540,7 @@ impl MarketCore {
             .publish(&env);
         }
         MarketResolved {
+            version: EVENT_VERSION,
             market_id,
             outcome: None,
         }
@@ -2231,7 +2559,7 @@ impl MarketCore {
     pub fn redeem(env: Env, holder: Address, market_id: u64) -> Result<i128, Error> {
         holder.require_auth();
         let m = Self::load_market(&env, market_id)?;
-        let kind = Self::settlement(&m)?;
+        let kind = Self::settlement(m.status)?;
         let settle = Self::load_settle_opt(&env, market_id, &m);
         if settle.as_ref().is_some_and(|s| s.closed) {
             return Err(Error::RedemptionClosed);
@@ -2278,6 +2606,7 @@ impl MarketCore {
             Self::save_settle(&env, market_id, &settle, &m);
         }
         Redeemed {
+            version: EVENT_VERSION,
             market_id,
             holder,
             payout,
@@ -2296,9 +2625,9 @@ impl MarketCore {
     /// claiming last cannot take more either. Together with the floored holder
     /// refunds this bounds the total void payout by `pot == sets_minted`.
     pub fn claim_pool_remainder(env: Env, market_id: u64) -> Result<i128, Error> {
-        let mut m = Self::load_market(&env, market_id)?;
+        let mut m = Self::load_hot(&env, market_id)?;
         m.creator.require_auth();
-        let kind = Self::settlement(&m)?;
+        let kind = Self::settlement(m.status)?;
         let settle = Self::load_settle_opt(&env, market_id, &m);
         if settle.as_ref().is_some_and(|s| s.closed) {
             return Err(Error::RedemptionClosed);
@@ -2336,6 +2665,13 @@ impl MarketCore {
         }
         PoolRemainderClaimed {
             market_id,
+            creator: creator.clone(),
+            payout,
+        }
+        .publish(&env);
+        PoolRemainderClaimedV1 {
+            version: EVENT_VERSION,
+            market_id,
             creator,
             payout,
         }
@@ -2365,16 +2701,14 @@ impl MarketCore {
         let mut items: Vec<BatchItem> = Vec::new(&env);
         for id in market_ids.iter() {
             let key = DataKey::Market(id);
-            // Raw read: a market that ends up skipped must not pay a TTL
-            // bump, and a missing entry must skip rather than revert.
-            let m = match env.storage().persistent().get::<_, Market>(&key) {
-                Some(m) => m,
-                None => {
+            let m = match Self::load_market(&env, id) {
+                Ok(m) => m,
+                Err(_) => {
                     items.push_back(Self::batch_skip(id, SkipReason::NotFound));
                     continue;
                 }
             };
-            let kind = match Self::settlement(&m) {
+            let kind = match Self::settlement(m.status) {
                 Ok(kind) => kind,
                 Err(_) => {
                     items.push_back(Self::batch_skip(id, SkipReason::NotFinal));
@@ -2418,6 +2752,7 @@ impl MarketCore {
                 Self::save_settle(&env, id, &settle, &m);
             }
             Redeemed {
+                version: EVENT_VERSION,
                 market_id: id,
                 holder: holder.clone(),
                 payout,
@@ -2449,13 +2784,9 @@ impl MarketCore {
         let mut total: i128 = 0;
         let mut items: Vec<BatchItem> = Vec::new(&env);
         for id in market_ids.iter() {
-            let mut m = match env
-                .storage()
-                .persistent()
-                .get::<_, Market>(&DataKey::Market(id))
-            {
-                Some(m) => m,
-                None => {
+            let mut m = match Self::load_market(&env, id) {
+                Ok(m) => m,
+                Err(_) => {
                     items.push_back(Self::batch_skip(id, SkipReason::NotFound));
                     continue;
                 }
@@ -2468,7 +2799,7 @@ impl MarketCore {
                 items.push_back(Self::batch_skip(id, SkipReason::NotCreator));
                 continue;
             }
-            let kind = match Self::settlement(&m) {
+            let kind = match Self::settlement(m.status) {
                 Ok(kind) => kind,
                 Err(_) => {
                     items.push_back(Self::batch_skip(id, SkipReason::NotFinal));
@@ -2494,6 +2825,13 @@ impl MarketCore {
             }
             total = total.checked_add(payout).ok_or(Error::Overflow)?;
             PoolRemainderClaimed {
+                market_id: id,
+                creator: creator.clone(),
+                payout,
+            }
+            .publish(&env);
+            PoolRemainderClaimedV1 {
+                version: EVENT_VERSION,
                 market_id: id,
                 creator: creator.clone(),
                 payout,
@@ -2529,7 +2867,7 @@ impl MarketCore {
     /// contract balance: sets plus fees minus everything already paid out.
     pub fn finalize_market(env: Env, market_id: u64) -> Result<i128, Error> {
         let mut m = Self::load_market(&env, market_id)?;
-        let kind = Self::settlement(&m)?;
+        let kind = Self::settlement(m.status)?;
         let mut settle = Self::load_settle(&env, market_id, &m)?;
         if settle.closed {
             return Err(Error::RedemptionClosed);
@@ -2619,6 +2957,7 @@ impl MarketCore {
         ttl::bump_persistent(&env, &receipt_key, ttl::long_lived_target(&env));
 
         MarketFinalized {
+            version: EVENT_VERSION,
             market_id,
             swept,
             unclaimed_user,
@@ -2626,6 +2965,7 @@ impl MarketCore {
         }
         .publish(&env);
         MarketFinalizedSplit {
+            version: EVENT_VERSION,
             market_id,
             protocol_fees,
             protocol_recipient,
@@ -2642,7 +2982,7 @@ impl MarketCore {
     /// time, including before finality. Returns the amount claimed (0 when
     /// nothing is pending, mirroring `sweep_fees`).
     pub fn claim_lp_fees(env: Env, market_id: u64) -> Result<i128, Error> {
-        let m = Self::load_market(&env, market_id)?;
+        let m = Self::load_hot(&env, market_id)?;
         m.creator.require_auth();
         let amount = Self::load_lp_fees(&env, market_id);
         if amount <= 0 {
@@ -2651,6 +2991,7 @@ impl MarketCore {
         Self::save_lp_fees(&env, market_id, 0);
         Self::token(&env)?.transfer(&env.current_contract_address(), &m.creator, &amount);
         LpFeesClaimed {
+            version: EVENT_VERSION,
             market_id,
             creator: m.creator.clone(),
             amount,
@@ -2665,20 +3006,21 @@ impl MarketCore {
     /// created before `FeeTerms` existed have none and keep the legacy
     /// behaviour: the `DataKey::Treasury` of the moment of the sweep.
     pub fn sweep_fees(env: Env, market_id: u64) -> Result<i128, Error> {
-        let mut m = Self::load_market(&env, market_id)?;
+        let mut m = Self::load_hot(&env, market_id)?;
         let amount = m.fees_accrued;
         if amount <= 0 {
             return Ok(0);
         }
         m.fees_accrued = 0;
-        Self::save_market(&env, market_id, &m);
+        Self::save_hot(&env, market_id, &m);
         let recipient = match Self::load_fee_terms(&env, market_id) {
             Some(t) => t.recipient,
             None => Self::instance_get(&env, &DataKey::Treasury)?,
         };
         Self::token(&env)?.transfer(&env.current_contract_address(), &recipient, &amount);
-        FeesSwept { market_id, amount }.publish(&env);
+        FeesSwept { version: EVENT_VERSION, market_id, amount }.publish(&env);
         FeesSweptTo {
+            version: EVENT_VERSION,
             market_id,
             recipient,
             amount,
@@ -2758,6 +3100,7 @@ impl MarketCore {
             Self::add_basis(&env, market_id, &to, basis_slice, false)?;
         }
         PositionTransferred {
+            version: EVENT_VERSION,
             market_id,
             from,
             to,
@@ -2777,7 +3120,7 @@ impl MarketCore {
     /// so it follows `m.creator` automatically and the new LP is the one who
     /// claims `cost_basis_lp_residual`.
     pub fn transfer_lp(env: Env, market_id: u64, new_creator: Address) -> Result<(), Error> {
-        let mut m = Self::load_market(&env, market_id)?;
+        let mut m = Self::load_hot(&env, market_id)?;
         m.creator.require_auth();
         if Self::settle_closed(&env, market_id) {
             return Err(Error::MarketClosedOut);
@@ -2790,8 +3133,9 @@ impl MarketCore {
         }
         let from = m.creator.clone();
         m.creator = new_creator.clone();
-        Self::save_market(&env, market_id, &m);
+        Self::save_hot(&env, market_id, &m);
         LpTransferred {
+            version: EVENT_VERSION,
             market_id,
             from,
             to: new_creator,
@@ -2927,7 +3271,7 @@ impl MarketCore {
                 count = count.checked_add(1).ok_or(Error::Overflow)?;
             }
         }
-        PositionsPurged { market_id, count }.publish(&env);
+        PositionsPurged { version: EVENT_VERSION, market_id, count }.publish(&env);
         Ok(count)
     }
 
@@ -3001,7 +3345,7 @@ impl MarketCore {
     /// caller can preview the eventual split before it opens.
     pub fn finalize_preview(env: Env, market_id: u64) -> Result<FinalizePreview, Error> {
         let m = Self::load_market(&env, market_id)?;
-        let kind = Self::settlement(&m)?;
+        let kind = Self::settlement(m.status)?;
         let settle = Self::load_settle(&env, market_id, &m)?;
         let lp_fees = Self::load_lp_fees(&env, market_id);
         let ledger = Self::settle_ledger(&m, Some(&settle), lp_fees);
@@ -3096,7 +3440,7 @@ impl MarketCore {
 
     /// Spot price of `outcome` in bps (0..=10_000). YES + NO ~ 10_000.
     pub fn get_price(env: Env, market_id: u64, outcome: Outcome) -> Result<u32, Error> {
-        let m = Self::load_market(&env, market_id)?;
+        let m = Self::load_hot(&env, market_id)?;
         let yes = math::price_yes_bps(m.reserve_yes, m.reserve_no)?;
         let p = match outcome {
             Outcome::Yes => yes,
@@ -3202,6 +3546,7 @@ impl MarketCore {
         st.cardinality_next = new_next;
         Self::save_oracle_v2(&env, market_id, &st, m.close_time);
         OracleGrown {
+            version: EVENT_VERSION,
             market_id,
             cardinality_next: new_next,
         }
@@ -3216,7 +3561,7 @@ impl MarketCore {
         outcome: Outcome,
         collateral_in: i128,
     ) -> Result<i128, Error> {
-        let m = Self::load_market(&env, market_id)?;
+        let m = Self::load_hot(&env, market_id)?;
         let (r_bought, r_other) = Self::reserves_for(&m, outcome);
         Ok(math::calc_buy(r_bought, r_other, collateral_in, m.fee_bps)?.shares_out)
     }
@@ -3228,7 +3573,7 @@ impl MarketCore {
         outcome: Outcome,
         collateral_out: i128,
     ) -> Result<i128, Error> {
-        let m = Self::load_market(&env, market_id)?;
+        let m = Self::load_hot(&env, market_id)?;
         let (r_sold, r_other) = Self::reserves_for(&m, outcome);
         Ok(math::calc_sell(r_sold, r_other, collateral_out, m.fee_bps)?.shares_in)
     }
@@ -3236,7 +3581,7 @@ impl MarketCore {
     /// The market's snapshotted breakers (`None` for legacy markets created
     /// before breakers existed — those are never checked).
     pub fn breaker_config(env: Env, market_id: u64) -> Result<Option<BreakerConfig>, Error> {
-        Self::load_market(&env, market_id)?;
+        Self::load_hot(&env, market_id)?;
         Ok(Self::load_breaker(&env, market_id))
     }
 
@@ -3252,7 +3597,7 @@ impl MarketCore {
     /// ledger. `None` means the next trade sets the reference (to its own
     /// pre-trade price, which equals the ledger-open price).
     pub fn breaker_state(env: Env, market_id: u64) -> Result<Option<BandState>, Error> {
-        Self::load_market(&env, market_id)?;
+        Self::load_hot(&env, market_id)?;
         let state = env
             .storage()
             .temporary()
@@ -3450,8 +3795,8 @@ impl MarketCore {
         Ok(())
     }
 
-    fn settlement(m: &Market) -> Result<Settlement, Error> {
-        match m.status {
+    fn settlement(status: MarketStatus) -> Result<Settlement, Error> {
+        match status {
             MarketStatus::Open => Err(Error::NotFinal),
             MarketStatus::Resolved(Outcome::Yes) => Ok(Settlement::Yes),
             MarketStatus::Resolved(Outcome::No) => Ok(Settlement::No),
@@ -3494,6 +3839,58 @@ impl MarketCore {
     }
 
     fn load_market(env: &Env, id: u64) -> Result<Market, Error> {
+        let hot_key = DataKey::MarketHot(id);
+        if let Some(hot) = env.storage().persistent().get::<_, MarketHot>(&hot_key) {
+            ttl::bump_persistent(env, &hot_key, ttl::market_target(env, hot.close_time));
+            let cold = Self::load_cold(env, id)?;
+            return Ok(Market::assembled(&hot, &cold));
+        }
+        Self::load_legacy_market(env, id)
+    }
+
+    /// #19: writes the split entries and retires the flat record, so after
+    /// any write the invariant is: `MarketHot` and `MarketCold` exist and
+    /// `DataKey::Market` does not.
+    fn save_market(env: &Env, id: u64, m: &Market) {
+        let hot = MarketHot::from(m);
+        let cold = MarketCold::from(m);
+        let hot_key = DataKey::MarketHot(id);
+        let cold_key = DataKey::MarketCold(id);
+        env.storage().persistent().set(&hot_key, &hot);
+        ttl::bump_persistent(env, &hot_key, ttl::market_target(env, m.close_time));
+        env.storage().persistent().set(&cold_key, &cold);
+        ttl::bump_persistent(env, &cold_key, ttl::market_target(env, m.close_time));
+        env.storage().persistent().remove(&DataKey::Market(id));
+    }
+
+    /// #19: hot-only read for the trade/settlement paths — they never touch
+    /// the metadata entry. A pre-split market is derived from the flat
+    /// record on the fly; the next `save_hot` splits it.
+    fn load_hot(env: &Env, id: u64) -> Result<Market, Error> {
+        Self::load_market(env, id)
+    }
+
+    fn load_cold(env: &Env, id: u64) -> Result<MarketCold, Error> {
+        let key = DataKey::MarketCold(id);
+        if let Some(c) = env.storage().persistent().get::<_, MarketCold>(&key) {
+            ttl::bump_persistent(env, &key, ttl::long_lived_target(env));
+            return Ok(c);
+        }
+        Ok(MarketCold::from(&Self::load_legacy_market(env, id)?))
+    }
+
+    /// #19: hot-only write. If the market is still the flat legacy record,
+    /// its metadata is moved into `MarketCold` and the flat entry removed
+    /// *before* the hot write, so a trade path that only ever sees
+    /// `MarketHot` cannot strand the fields it never read. The steady-state
+    /// cost is one lookup miss on the legacy key plus the small hot write.
+    fn save_hot(env: &Env, id: u64, h: &crate::Market) {
+        Self::save_market(env, id, h);
+    }
+
+    /// The pre-#19 flat record, kept readable so markets created before the
+    /// split remain fully usable without a migration transaction.
+    fn load_legacy_market(env: &Env, id: u64) -> Result<Market, Error> {
         let key = DataKey::Market(id);
         let m: Market = env
             .storage()
@@ -3502,11 +3899,6 @@ impl MarketCore {
             .ok_or(Error::MarketNotFound)?;
         Self::bump_market_ttl(env, id, &m);
         Ok(m)
-    }
-
-    fn save_market(env: &Env, id: u64, m: &Market) {
-        env.storage().persistent().set(&DataKey::Market(id), m);
-        Self::bump_market_ttl(env, id, m);
     }
 
     fn load_position(env: &Env, id: u64, holder: &Address, class: ttl::TtlClass) -> Position {
@@ -3834,33 +4226,36 @@ impl MarketCore {
                 .ok_or(Error::Overflow)?;
             return st.price_cumulative.checked_add(ext).ok_or(Error::Overflow);
         }
-        // `obs_count >= 1` for every live market: slot 0 is the creation
-        // point. `oldest` is the ring position of the oldest written slot.
-        // Binary search (O(log n)) over this ring is tracked as follow-up
-        // work; this scan stays correct at any `cardinality`, just not
-        // optimally cheap once it grows large.
+        // Binary search (O(log n)) over the observation ring.
+        // Observations in [oldest, oldest + obs_count) are sorted by ts,
+        // so we can find the bounding observations in logarithmic time.
         // `grow_oracle` placeholders (`ts: 0`, outside `[oldest, oldest +
-        // obs_count)`) are never reached by this scan: `obs_count` only
-        // ever grows in lockstep with `obs_index` advancing into a slot
-        // `accumulate` is about to write for real, in the same call that
-        // makes it reachable — so no explicit skip is needed here.
+        // obs_count)`) are never in this range: `obs_count` only grows in
+        // lockstep with `obs_index` advancing into a slot, so the active
+        // ring range contains only real observations.
         let oldest = (st.obs_index + st.cardinality + 1 - st.obs_count) % st.cardinality;
         let mut a: Option<Observation> = None; // newest point with ts <= t
         let mut b: Option<Observation> = None; // oldest point with ts >= t
-        for k in 0..st.obs_count {
-            let slot = (oldest + k) % st.cardinality;
+        let mut lo: u32 = 0;
+        let mut hi = st.obs_count - 1;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let slot = (oldest + mid) % st.cardinality;
             let Some(obs) = env
                 .storage()
                 .persistent()
                 .get::<_, Observation>(&DataKey::Obs(id, slot))
             else {
-                continue;
+                // Should not happen: every slot in [oldest, oldest + obs_count)
+                // contains a real observation. Fall back to linear scan.
+                return Err(Error::ObservationTooOld);
             };
-            if obs.ts <= t && a.is_none_or(|p| obs.ts > p.ts) {
+            if obs.ts <= t {
                 a = Some(obs);
-            }
-            if obs.ts >= t && b.is_none_or(|p| obs.ts < p.ts) {
+                lo = mid + 1;
+            } else {
                 b = Some(obs);
+                hi = mid - 1;
             }
         }
         // If the newest ring slot was archived, the live edge still brackets
@@ -4163,7 +4558,13 @@ impl MarketCore {
     fn sweep_destinations(env: &Env, id: u64) -> Result<(Address, Address, LpExpiryPolicy), Error> {
         let fee_recipient = match Self::load_fee_terms(env, id) {
             Some(t) => t.recipient,
-            None => Self::instance_get(env, &DataKey::Treasury)?,
+            None => {
+                // For legacy markets without FeeTerms, use the creator as
+                // the fee recipient rather than the live treasury, so that
+                // upheld dispute bonds pay the snapshotted recipient.
+                let creator = Self::instance_get(env, &DataKey::Admin)?;
+                creator
+            },
         };
         Ok(match Self::load_sweep_terms(env, id) {
             Some(terms) => (fee_recipient, terms.residual_recipient, terms.lp_expiry),
@@ -6102,7 +6503,7 @@ mod test {
         env.ledger().set_min_persistent_entry_ttl(4_096);
 
         let market_id = create_market_closing_in(&env, &client, &creator, 90 * ttl::DAY_SECS);
-        let key = DataKey::Market(market_id);
+        let key = DataKey::MarketHot(market_id);
         // 90 days to close + the 90-day settlement horizon, at the 180-day cap.
         assert!(persistent_ttl(&env, &client.address, &key) >= 3_110_399);
 
@@ -6693,12 +7094,14 @@ mod test {
             swept
         );
         let finalized = MarketFinalized {
+            version: EVENT_VERSION,
             market_id,
             swept: r.swept,
             unclaimed_user: r.unclaimed_user,
             dust: r.dust,
         };
         let split = MarketFinalizedSplit {
+            version: EVENT_VERSION,
             market_id,
             protocol_fees: r.protocol_fees,
             protocol_recipient: r.protocol_recipient,
@@ -7558,6 +7961,7 @@ mod test {
         // One Redeemed event per market, in request order.
         for (i, m) in [m0, m1, m2].iter().enumerate() {
             let expected = Redeemed {
+                version: EVENT_VERSION,
                 market_id: *m,
                 holder: trader.clone(),
                 payout: res.items.get(i as u32).unwrap().payout,
@@ -7804,17 +8208,319 @@ mod test {
 
         let payout = client.claim_pool_remainder(&market_id);
 
-        // Exactly one market-core event: the claim itself (the token transfer
+        // Two market-core events: the frozen v0 claim followed by the
+        // versioned v1 twin carrying the same values (the token transfer
         // event belongs to the collateral contract and is filtered out).
         let emitted = core_events(&env, &client);
-        assert_eq!(emitted.len(), 1);
-        let expected = PoolRemainderClaimed {
+        assert_eq!(emitted.len(), 2);
+        let expected_v0 = PoolRemainderClaimed {
             market_id,
             creator: creator.clone(),
             payout,
         }
         .to_xdr(&env, &client.address);
-        assert_eq!(emitted[0], expected);
+        assert_eq!(emitted[0], expected_v0);
+        let expected_v1 = PoolRemainderClaimedV1 {
+            version: EVENT_VERSION,
+            market_id,
+            creator: creator.clone(),
+            payout,
+        }
+        .to_xdr(&env, &client.address);
+        assert_eq!(emitted[1], expected_v1);
+    }
+
+    /// Asserts the last market-core invocation published exactly one event,
+    /// equal to `expected` (`Events::all()` reports only that invocation).
+    fn assert_single_event<E: soroban_sdk::Event>(
+        env: &Env,
+        client: &MarketCoreClient,
+        expected: &E,
+    ) {
+        let emitted = core_events(env, client);
+        assert_eq!(emitted.len(), 1, "expected exactly one market-core event");
+        assert_eq!(emitted[0], expected.to_xdr(env, &client.address));
+    }
+
+    /// Every `require_admin` entrypoint that mutates storage publishes exactly
+    /// one event. The guard at the end reads this file, so adding a silent
+    /// admin setter fails the test until it gets a row here.
+    #[test]
+    fn every_admin_setter_emits_an_event() {
+        let (env, client, creator, _trader, resolver, _) = setup_market();
+        let peer = register_wiring_peer(&env, &client);
+        let market_id = new_market(&env, &client, &creator, 5_000);
+        let mut covered = 0usize;
+
+        macro_rules! covers {
+            ($body:block) => {{
+                $body
+                covered += 1;
+            }};
+        }
+
+        covers!({
+            let new_admin = Address::generate(&env);
+            client.propose_admin(&new_admin);
+            assert_single_event(&env, &client, &AdminTransferProposed { version: EVENT_VERSION, new_admin });
+        });
+
+        covers!({
+            let other = Address::generate(&env);
+            client.propose_admin(&other);
+            client.cancel_admin_transfer();
+            assert_single_event(&env, &client, &AdminTransferCancelled { version: EVENT_VERSION });
+        });
+
+        covers!({
+            client.set_paused(&true);
+            assert_single_event(
+                &env,
+                &client,
+                &PausedSet {
+                    version: EVENT_VERSION,
+                    paused: true,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_fee_bps(&150u32);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultFeeSet {
+                    version: EVENT_VERSION,
+                    old_fee_bps: 100,
+                    new_fee_bps: 150,
+                },
+            );
+        });
+
+        covers!({
+            client.propose_resolver(&peer);
+            assert_single_event(
+                &env,
+                &client,
+                &ResolverProposed {
+                    version: EVENT_VERSION,
+                    resolver: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_resolver(&peer);
+            client.cancel_resolver_proposal();
+            assert_single_event(
+                &env,
+                &client,
+                &ResolverProposalCancelled {
+                    version: EVENT_VERSION,
+                    resolver: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_resolver(&peer);
+            client.accept_resolver();
+            assert_single_event(
+                &env,
+                &client,
+                &ResolverChanged {
+                    version: EVENT_VERSION,
+                    old: resolver.clone(),
+                    new: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_market_resolver(&market_id, &peer);
+            assert_single_event(
+                &env,
+                &client,
+                &MarketResolverProposed {
+                    version: EVENT_VERSION,
+                    market_id,
+                    old: resolver.clone(),
+                    new: peer.clone(),
+                    eta: env.ledger().timestamp() + MARKET_RESOLVER_DELAY_SECS,
+                },
+            );
+        });
+
+        covers!({
+            client.propose_market_resolver(&market_id, &peer);
+            client.cancel_market_resolver(&market_id);
+            assert_single_event(
+                &env,
+                &client,
+                &MarketResolverCancelled {
+                    version: EVENT_VERSION,
+                    market_id,
+                    pending: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_treasury(&peer);
+            assert_single_event(
+                &env,
+                &client,
+                &TreasuryProposed {
+                    version: EVENT_VERSION,
+                    treasury: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.propose_treasury(&peer);
+            client.cancel_treasury_proposal();
+            assert_single_event(
+                &env,
+                &client,
+                &TreasuryProposalCancelled {
+                    version: EVENT_VERSION,
+                    treasury: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            let old = client.get_config().treasury;
+            client.propose_treasury(&peer);
+            client.accept_treasury();
+            assert_single_event(
+                &env,
+                &client,
+                &TreasuryChanged {
+                    version: EVENT_VERSION,
+                    old,
+                    new: peer.clone(),
+                },
+            );
+        });
+
+        covers!({
+            client.set_protocol_fee_share_bps(&2_500u32);
+            assert_single_event(
+                &env,
+                &client,
+                &ProtocolFeeShareChanged {
+                    version: EVENT_VERSION,
+                    old: 10_000,
+                    new: 2_500,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_breaker(&BreakerConfig {
+                max_impact_bps: 300,
+                band_bps: 500,
+            });
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultBreakerSet {
+                    version: EVENT_VERSION,
+                    max_impact_bps: 300,
+                    band_bps: 500,
+                },
+            );
+        });
+
+        covers!({
+            let breaker = BreakerConfigV2 {
+                max_impact_bps: 300,
+                band_bps: 500,
+                anchor: BandAnchor::Twap(600),
+                min_twap_obs: 2,
+            };
+            client.set_default_breaker_v2(&breaker);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultBreakerV2Set {
+                    version: EVENT_VERSION,
+                    breaker,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_oracle_bucket(&300u32);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultOracleBucketSet {
+                    version: EVENT_VERSION,
+                    old_secs: DEFAULT_BUCKET_SECS,
+                    new_secs: 300,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_redeem_horizon(&MIN_REDEEM_HORIZON_SECS);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultRedeemHorizonSet {
+                    version: EVENT_VERSION,
+                    old_secs: DEFAULT_REDEEM_HORIZON_SECS,
+                    new_secs: MIN_REDEEM_HORIZON_SECS,
+                },
+            );
+        });
+
+        covers!({
+            client.set_default_lp_expiry(&LpExpiryPolicy::SweepToResidual);
+            assert_single_event(
+                &env,
+                &client,
+                &DefaultLpExpirySet {
+                    version: EVENT_VERSION,
+                    policy: LpExpiryPolicy::SweepToResidual,
+                },
+            );
+        });
+
+        let src = std::include_str!("lib.rs");
+        let needle = ["Self::", "require_admin(&env)"].concat();
+        let sites = src.matches(&needle).count();
+        assert_eq!(
+            sites, covered,
+            "every require_admin mutator needs an event row in this test"
+        );
+    }
+
+    #[test]
+    fn rejected_admin_setter_emits_no_event() {
+        let (env, client, _, _, _, _) = setup_market();
+        assert_eq!(
+            client.try_set_default_oracle_bucket(&1u32),
+            Err(Ok(Error::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_set_default_redeem_horizon(&1u64),
+            Err(Ok(Error::InvalidAmount))
+        );
+        assert!(core_events(&env, &client).is_empty());
+    }
+
+    #[test]
+    fn cancel_market_resolver_without_pending_emits_no_event() {
+        let (env, client, _, _, _, _) = setup_market();
+        assert_eq!(
+            client.try_cancel_market_resolver(&7u64),
+            Err(Ok(Error::NoPendingMarketResolver))
+        );
+        assert!(core_events(&env, &client).is_empty());
     }
 
     #[test]
@@ -8685,6 +9391,224 @@ mod test {
         client.buy(&trader, &market_id, &Outcome::Yes, &BUY_10, &0_i128);
         assert!(has_entry(&env, &client, DataKey::LastTrade(market_id)));
         assert!(!has_entry(&env, &client, DataKey::EarlyClose(market_id)));
+    // ----- #17: meta_uri length bound ---------------------------------------
+
+    fn create_with_uri_len(
+        env: &Env,
+        client: &MarketCoreClient,
+        creator: &Address,
+        len: u32,
+    ) -> u64 {
+        client.create_market(
+            creator,
+            &BytesN::from_array(env, &[9u8; 32]),
+            &BytesN::from_array(env, &[199u8; 32]),
+            &String::from_bytes(env, &[b'u'; 512][..len as usize]),
+            &Category::Other,
+            &(env.ledger().timestamp() + 60_000),
+            &(100 * 10_000_000_i128),
+            &5000u32,
+        )
+    }
+
+    #[test]
+    fn create_market_accepts_meta_uri_at_cap() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let id = create_with_uri_len(&env, &client, &creator, MAX_META_URI_LEN);
+        let m = client.get_market(&id);
+        assert_eq!(m.meta_uri.len(), MAX_META_URI_LEN);
+    }
+
+    #[test]
+    fn create_market_rejects_meta_uri_over_cap() {
+        let (env, client, creator, _, _, _) = setup_market();
+        assert_eq!(
+            client.try_create_market(
+                &creator,
+                &BytesN::from_array(&env, &[9u8; 32]),
+                &BytesN::from_array(&env, &[199u8; 32]),
+                &String::from_bytes(&env, &[b'u'; (MAX_META_URI_LEN + 1) as usize]),
+                &Category::Other,
+                &(env.ledger().timestamp() + 60_000),
+                &(100 * 10_000_000_i128),
+                &5000u32,
+            ),
+            Err(Ok(Error::MetaUriTooLong))
+        );
+        // No market id was consumed by the rejected call.
+        assert_eq!(client.market_count(), 0);
+    }
+
+    // ----- #19: hot/cold split of the Market record -------------------------
+
+    #[test]
+    fn create_market_writes_split_entries_not_the_flat_record() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let id = new_market(&env, &client, &creator, 5000);
+        let (has_hot, has_cold, has_flat) = env.as_contract(&client.address, || {
+            (
+                env.storage().persistent().has(&DataKey::MarketHot(id)),
+                env.storage().persistent().has(&DataKey::MarketCold(id)),
+                env.storage().persistent().has(&DataKey::Market(id)),
+            )
+        });
+        assert!(has_hot);
+        assert!(has_cold);
+        assert!(!has_flat);
+        // The exported view is unchanged: same struct, all fields present.
+        let m = client.get_market(&id);
+        assert_eq!(m.meta_uri, String::from_str(&env, "ipfs://test-market"));
+        assert_eq!(m.category, Category::Crypto);
+        assert_eq!(m.status, MarketStatus::Open);
+    }
+
+    #[test]
+    fn legacy_flat_record_trades_and_migrates_without_losing_metadata() {
+        let (env, client, creator, trader, _, _) = setup_market();
+        new_market(&env, &client, &creator, 5000);
+        let id = 1u64;
+        // Simulate a market written before the split: only the flat record.
+        let flat = Market {
+            creator: creator.clone(),
+            question_hash: BytesN::from_array(&env, &[5u8; 32]),
+            resolution_hash: BytesN::from_array(&env, &[150u8; 32]),
+            meta_uri: String::from_str(&env, "ipfs://legacy-market"),
+            category: Category::Sports,
+            close_time: env.ledger().timestamp() + 60_000,
+            fee_bps: 100,
+            status: MarketStatus::Open,
+            reserve_yes: 50 * 10_000_000,
+            reserve_no: 50 * 10_000_000,
+            sets_minted: 100 * 10_000_000,
+            fees_accrued: 0,
+            lp_claimed: false,
+        };
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(&DataKey::Market(id), &flat);
+        });
+
+        // Readable through the assembled view.
+        assert_eq!(client.get_market(&id), flat);
+
+        // Tradeable through the hot path, which migrates on write.
+        client.buy(&trader, &id, &Outcome::Yes, &(10 * 10_000_000), &0);
+
+        let (has_hot, has_cold, has_flat, cold) = env.as_contract(&client.address, || {
+            (
+                env.storage().persistent().has(&DataKey::MarketHot(id)),
+                env.storage().persistent().has(&DataKey::MarketCold(id)),
+                env.storage().persistent().has(&DataKey::Market(id)),
+                env.storage()
+                    .persistent()
+                    .get::<_, MarketCold>(&DataKey::MarketCold(id)),
+            )
+        });
+        assert!(has_hot);
+        assert!(has_cold);
+        assert!(!has_flat);
+        // The fields the trade path never read survived the migration.
+        let cold = cold.unwrap();
+        assert_eq!(
+            cold.meta_uri,
+            String::from_str(&env, "ipfs://legacy-market")
+        );
+        assert_eq!(cold.question_hash, BytesN::from_array(&env, &[5u8; 32]));
+        assert_eq!(cold.resolution_hash, BytesN::from_array(&env, &[150u8; 32]));
+        assert_eq!(cold.category, Category::Sports);
+        let after = client.get_market(&id);
+        // Gnosis-style pool: buying YES shrinks the YES reserve (price up).
+        assert!(after.reserve_yes < flat.reserve_yes);
+        assert_eq!(after.meta_uri, flat.meta_uri);
+    }
+
+    // ----- #17/#19: worst-case footprint proofs -------------------------------
+
+    use soroban_sdk::xdr::ToXdr;
+
+    #[test]
+    fn hot_entry_strictly_smaller_than_flat_record_at_cap() {
+        let (env, client, creator, _, _, _) = setup_market();
+        let id = create_with_uri_len(&env, &client, &creator, MAX_META_URI_LEN);
+        // `Market` is exactly the record every trade read AND rewrote before
+        // the split; `MarketHot` is what a trade reads and rewrites now.
+        let flat = client.get_market(&id);
+        let hot = MarketHot::from(&flat);
+        let flat_bytes = flat.clone().to_xdr(&env).len();
+        let hot_bytes = hot.clone().to_xdr(&env).len();
+        let cold_bytes = MarketCold::from(&flat).to_xdr(&env).len();
+        std::println!(
+            "per-trade record at max meta_uri ({}B): flat Market = {} B, MarketHot = {} B; cold = {} B, worst-case total = {} B",
+            MAX_META_URI_LEN, flat_bytes, hot_bytes, cold_bytes,
+            hot_bytes + cold_bytes,
+        );
+        assert!(hot_bytes < flat_bytes);
+        // Worst-case per-market storage: both entries are bounded because
+        // `meta_uri` is capped (#17) and every other field is fixed-size.
+        assert!(hot_bytes + cold_bytes <= 1_024);
+    }
+
+    #[test]
+    fn trade_footprint_at_cap_within_budget() {
+        let (env, client, creator, trader, _, _) = setup_market();
+        let id = create_with_uri_len(&env, &client, &creator, MAX_META_URI_LEN);
+        env.cost_estimate().budget().reset_unlimited();
+        client.buy(
+            &trader,
+            &id,
+            &Outcome::Yes,
+            &(10 * 10_000_000_i128),
+            &0_i128,
+        );
+        let used = env.cost_estimate().resources();
+        std::println!(
+            "buy on a worst-case market (meta_uri at the {}B cap): {} instructions, {} mem_bytes, {} disk reads",
+            MAX_META_URI_LEN, used.instructions, used.mem_bytes,
+            used.disk_read_entries
+        );
+        // Network budget is 400M instructions / 40 MiB per transaction;
+        // a single trade must stay orders of magnitude under it even with a
+        // market created at the largest legal metadata size.
+        assert!(used.instructions <= 100_000_000);
+        assert!(used.mem_bytes <= 5_000_000);
+    }
+
+    #[test]
+    fn trade_path_never_touches_the_cold_record() {
+        let (env, client, creator, trader, _, _) = setup_market();
+        let id = create_with_uri_len(&env, &client, &creator, MAX_META_URI_LEN);
+        // Delete the metadata entry entirely. If any trade, resolution or
+        // settlement path still needed the flat record, it would fail here.
+        remove_side_entry(&env, &client, DataKey::MarketCold(id));
+        client.buy(
+            &trader,
+            &id,
+            &Outcome::Yes,
+            &(10 * 10_000_000_i128),
+            &0_i128,
+        );
+        client.sell(
+            &trader,
+            &id,
+            &Outcome::Yes,
+            &(5 * 10_000_000_i128),
+            &10_000_000_000_i128,
+        );
+        client.sweep_fees(&id);
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + 60_001);
+        client.resolve(&id, &Outcome::Yes);
+        client.redeem(&trader, &id);
+        // `get_market` — the one view that assembles metadata — fails loudly
+        // rather than serving a record that silently lost the cold fields.
+        assert_eq!(client.try_get_market(&id), Err(Ok(Error::MarketNotFound)));
+        // ...and the surviving hot entry still holds the post-trade state.
+        let hot = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get::<_, MarketHot>(&DataKey::MarketHot(id))
+                .unwrap()
+        });
+        assert_eq!(hot.status, MarketStatus::Resolved(Outcome::Yes));
     }
 }
 

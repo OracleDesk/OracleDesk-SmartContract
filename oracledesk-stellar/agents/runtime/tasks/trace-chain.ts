@@ -24,7 +24,8 @@ import { registryErrorName, TERMINAL_TRACE_ERRORS } from "../../core/trace.js";
 import { ChainUnsupportedError, type ChainHeadRead, type StellarAdapter } from "../../stellar/adapter.js";
 import type { TraceSigner } from "../../stellar/signers/trace-signer.js";
 import { AbortedError, type TaskContext } from "../runtime.js";
-import { pendingTraces, publishPendingTraces, TRACES, type PendingTrace } from "./traces.js";
+import type { Priority } from "../scheduler.js";
+import { pendingTraces, publishPendingTraces, TRACES, type PendingTrace, type PublishOptions } from "./traces.js";
 
 export const TRACE_CHAIN = "traceChain";
 export const TRACE_PUBLISH_BATCH = 10;
@@ -45,15 +46,19 @@ export interface TraceChainConfig {
   mode: TraceChainMode;
   signer?: TraceSigner;
   batch?: number;
+  /** #347: engine identity committed in the reasoning registry. */
+  manifest?: { version: number; hash: string };
+  /** #482: legacy-path publish isolation knobs (max attempts, backoff). */
+  publish?: PublishOptions;
 }
 
 export type ChainAdapter = Pick<
   StellarAdapter,
-  "agent" | "mode" | "registryId" | "networkPassphrase" | "publishChainedTraceSigned" | "agentChainHead"
+  "agent" | "mode" | "registryId" | "networkPassphrase" | "publishChainedTraceSigned" | "publishChainedTraceSignedWithManifest" | "agentChainHead"
 >;
 
 /** Registry validation errors: the trace can never land as recorded (#349, #322). */
-const REJECTED_ERRORS = { ...TERMINAL_TRACE_ERRORS, 3007: "EmptyCid", 3025: "InvalidKey", 3030: "CidTooLong" } as const;
+const REJECTED_ERRORS = { ...TERMINAL_TRACE_ERRORS, 3007: "EmptyCid", 3025: "InvalidKey", 3030: "CidTooLong", 3068: "ManifestRequired", 3069: "ManifestChanged", 3070: "ManifestVersionOverflow" } as const;
 const CHAIN_HEAD_MISMATCH = { 3008: "ChainHeadMismatch" } as const;
 
 export class TraceChainConfigError extends Error {
@@ -133,6 +138,9 @@ async function publishOne(
   signer: TraceSigner,
   key: string,
   t: PendingTrace,
+  publish?: PublishOptions,
+  sched?: { priority?: Priority; deadlineMs?: number },
+  manifestVersion?: number,
 ): Promise<Outcome> {
   const agent = adapter.agent;
   return ctx.submit(async () => {
@@ -157,7 +165,7 @@ async function publishOne(
           traceHash,
         });
         const signature = await signer.signAttestation(msg);
-        const res = await adapter.publishChainedTraceSigned({
+        const publishArgs = {
           agent,
           market_id: t.marketId,
           action: t.action,
@@ -167,7 +175,10 @@ async function publishOne(
           prev_trace_hash: Buffer.from(st.headHash, "hex"),
           signing_key: Buffer.from(signer.publicKey),
           signature: Buffer.from(signature),
-        });
+        };
+        const res = manifestVersion === undefined
+          ? await adapter.publishChainedTraceSigned(publishArgs)
+          : await adapter.publishChainedTraceSignedWithManifest({ ...publishArgs, expected_manifest: manifestVersion });
         const traceId = res.dryRun ? undefined : BigInt(res.value);
         ctx.state.set<ChainState>(TRACE_CHAIN, agent, {
           seq: expectedSeq,
@@ -195,13 +206,26 @@ async function publishOne(
           return "rejected";
         }
         const attempts = t.attempts + 1;
-        const nextAttemptAt = ctx.now() + Math.min(BACKOFF_BASE_MS * 2 ** (attempts - 1), BACKOFF_MAX_MS);
-        ctx.state.set<PendingTrace>(TRACES, key, { ...t, attempts, nextAttemptAt });
-        ctx.log.warn("TRACE_PUBLISH_FAILED", { key, attempts, nextAttemptAt, err });
+        // #482: after maxAttempts a chained trace is dead too; it stays at the
+        // head of the queue conceptually but no longer blocks retries forever.
+        const maxAttempts = publish?.maxAttempts;
+        const dead = maxAttempts !== undefined && attempts >= maxAttempts;
+        const base = publish?.backoffBaseMs ?? BACKOFF_BASE_MS;
+        const max = publish?.backoffMaxMs ?? BACKOFF_MAX_MS;
+        const nextAttemptAt = ctx.now() + Math.min(base * 2 ** (attempts - 1), max);
+        ctx.state.set<PendingTrace>(TRACES, key, {
+          ...t,
+          attempts,
+          status: dead ? "dead" : "pending",
+          nextAttemptAt,
+          lastError: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
+          maybeLanded: true,
+        });
+        ctx.log[dead ? "error" : "warn"](dead ? "TRACE_DEAD" : "TRACE_PUBLISH_FAILED", { key, attempts, nextAttemptAt, err });
         return "deferred";
       }
     }
-  }, `trace:${key}`);
+  }, `trace:${key}`, { priority: sched?.priority ?? "normal", deadlineMs: sched?.deadlineMs });
 }
 
 /**
@@ -213,21 +237,43 @@ async function publishOne(
  */
 export async function publishChain(
   ctx: TaskContext,
-  adapter: Pick<StellarAdapter, "agent" | "mode" | "publishTrace"> & Partial<ChainAdapter & Pick<StellarAdapter, "publishDecisionTrace">>,
+  adapter: Pick<StellarAdapter, "agent" | "mode" | "publishTrace"> & Partial<ChainAdapter & Pick<StellarAdapter, "publishDecisionTrace" | "publishTraceWithManifest">>,
   chain?: TraceChainConfig,
+  opts: { only?: string; priority?: Priority; deadlineMs?: number } = {},
 ): Promise<void> {
-  if (!chain || chain.mode === "legacy") return publishPendingTraces(adapter, ctx);
+  if (!chain || chain.mode === "legacy") {
+    if (chain?.manifest && !adapter.publishTraceWithManifest) throw new TraceChainConfigError("manifest-bound legacy publish needs publishTraceWithManifest");
+    const publisher = chain?.manifest
+      ? {
+          agent: adapter.agent,
+          mode: adapter.mode,
+          publishTrace: (args: Parameters<StellarAdapter["publishTrace"]>[0]) =>
+            adapter.publishTraceWithManifest!({ ...args, expected_manifest: chain.manifest!.version }),
+        }
+      : adapter;
+    // #482: the legacy publisher isolates failures per trace and returns a
+    // report instead of throwing; log the summary and let the tick continue.
+    const report = await publishPendingTraces(publisher, ctx, { ...chain?.publish, only: opts.only, priority: opts.priority, deadlineMs: opts.deadlineMs });
+    if (report.failed.length + report.dead.length > 0) {
+      ctx.log.warn("TRACE_PUBLISH_REPORT", { failed: report.failed, dead: report.dead, deferred: report.deferred });
+    }
+    return;
+  }
   if (!chain.signer) throw new TraceChainConfigError("chained trace mode without a trace signer");
+  if (chain.manifest && !adapter.publishChainedTraceSignedWithManifest) throw new TraceChainConfigError("manifest-bound chained publish needs publishChainedTraceSignedWithManifest");
   if (!adapter.publishChainedTraceSigned || !adapter.agentChainHead || !adapter.registryId || !adapter.networkPassphrase) {
     throw new TraceChainConfigError("chained trace mode needs an adapter with publishChainedTraceSigned and agentChainHead");
   }
   const chained = adapter as ChainAdapter;
   let budget = chain.batch ?? TRACE_PUBLISH_BATCH;
+  // `only` is ignored in chained mode: strict enqueue order is a chain
+  // invariant, so the caller's trace publishes only when everything before it
+  // has landed (#482 edge case for #349).
   for (const [key, t] of pendingTraces(ctx, adapter.agent)) {
     if (budget <= 0 || ctx.signal.aborted) return;
     if ((t.nextAttemptAt ?? 0) > ctx.now()) return; // keep enqueue order: wait for the backoff
     budget -= 1;
-    const outcome = await publishOne(ctx, chained, chain.signer, key, t);
+    const outcome = await publishOne(ctx, chained, chain.signer, key, t, chain.publish, opts, chain.manifest?.version);
     if (outcome === "deferred" || outcome === "dry-run") return;
   }
 }

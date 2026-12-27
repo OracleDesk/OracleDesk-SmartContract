@@ -23,17 +23,32 @@ Each contract owns a reserved range. Numeric codes are never reused across a
 boundary, so `Error(Contract, #N)` identifies the emitting contract even before
 you know which one it is:
 
-| Contract            | Range          | Base constant           |
-|---------------------|----------------|-------------------------|
-| `market-core`       | `1..=999`      | (implicit)              |
-| `resolver`          | `1001..=1999`  | `RESOLVER_ERROR_BASE`   |
-| `treasury`          | `2001..=2999`  | `TREASURY_ERROR_BASE`   |
-| `reasoning-registry`| `3001..=3999`  | `REGISTRY_ERROR_BASE`   |
+| Contract               | Range           | Base constant              |
+|------------------------|-----------------|----------------------------|
+| `market-core`          | `1..=999`       | (implicit)                 |
+| `resolver`             | `1001..=1999`   | `RESOLVER_ERROR_BASE`      |
+| `treasury`             | `2001..=2999`   | `TREASURY_ERROR_BASE`      |
+| `reasoning-registry`   | `3001..=3999`   | `REGISTRY_ERROR_BASE`      |
+| `router`               | `4001..=4999`   | `ROUTER_ERROR_BASE`        |
+| `timelock`             | `5001..=5999`   | `TIMELOCK_ERROR_BASE`      |
+| `signer-stake`         | `6001..=6999`   | `SIGNER_STAKE_ERROR_BASE`  |
+| `outcome-token`        | `7001..=7999`   | `OUTCOME_TOKEN_ERROR_BASE` |
+| `outcome-token-factory`| `8001..=8999`   | `OUTCOME_TOKEN_FACTORY_ERROR_BASE` |
+| `test-oracle`          | `9001..=9999`   | `TEST_ORACLE_ERROR_BASE`   |
 
 `market-core` keeps its existing `1..=22` numbering: moving it would change
 the ABI of an already-vendored wasm without a rebuild, and it is already
-disjoint from every caller's range. The other three were renumbered in place
-(variant names unchanged).
+disjoint from every caller's range. The other contracts were renumbered in
+place (variant names unchanged); `treasury`'s migration to `2001..=2999` is
+tracked separately (#498) and `reasoning-registry` was renumbered earlier.
+`scripts/interface-manifest/error-ranges.toml` is the machine-checked copy of
+this table (`make error-ranges`).
+
+Within the resolver's range, own variants occupy `1001..=1099`
+(`RESOLVER_ERROR_BASE = 1000`) and the mapped market-core/registry variants
+occupy `1101..=1199` (`RESOLVER_MAPPED_BASE = 1100`): callee failures that are
+normalised into caller-owned codes get their own sub-range so a mapped code
+can never collide with a resolver-native one.
 
 > Note: the `#[contracterror]` macro requires **integer-literal**
 > discriminants (`soroban-sdk` rejects arbitrary expressions), so the enum
@@ -64,9 +79,12 @@ invocation reverts and no partial state survives a failed cross-call. The
 panicking generated methods are never used on the production path.
 
 `treasury`'s name-dispatched trade calls (`core_trade`, which invoke
-`buy`/`buy_v2` by symbol) cannot decode into `market_core::Error` without
-exporting that type, so they map the numeric `soroban_sdk::Error` with
-`map_market_core_code` using the same table.
+`buy`/`buy_v2` by symbol) map the numeric `soroban_sdk::Error` through
+`map_market_core_code`, which decodes it with the generated
+`TryFrom<soroban_sdk::Error>` on the imported enum and feeds the same
+exhaustive `map_market_core_error` table — one table, not two. Since #490
+both functions are exhaustive matches with no wildcard arm, so a new
+market-core variant fails to compile until it is classified.
 
 ### Host and auth failures
 
@@ -101,27 +119,97 @@ gap.
 
 ## Treasury error numbering (#302)
 
-The treasury's `Error` enum currently uses `1..=999` with literal discriminants
-(no base-offset prefix). The ADR table above targets `2001..=2999` as the
-eventual stable range; that migration is a one-time ABI break that will happen
-when treasury is first deployed to mainnet from this branch. Until then, guard
-tests enforce:
+The treasury's `Error` enum uses explicit literal discriminants in the
+`2001..=2999` range reserved by the table above, anchored by
+`TREASURY_ERROR_BASE = 2000`. `docs/errors-migration.md` lists every
+variant's old → new code. The guard test
+`treasury_error_codes_are_unique_and_in_range` parses the enum out of the
+source and enforces:
 
-1. Every variant lies in `1..=999`.
+1. Every variant lies in `2001..=2999`.
 2. All discriminants are unique.
 3. `map_market_core_error` and `map_market_core_code` produce the correct
    `MarketCore*` variant for each market-core failure.
 
-The `MarketCore*` remapping variants occupy `29..=40`. They surface a
+The `MarketCore*` remapping variants occupy `29..=40`, with the variants
+added by #490 (`MarketCorePaused`, `MarketCoreDeadlineExpired`,
+`MarketCoreLimitPriceExceeded`, `MarketCoreBreakerTripped`,
+`MarketCoreCollateralShortfall`, `MarketCoreInvalidMarketParams`,
+`MarketCoreRedemptionClosed`) continuing at `110..=116` until #498 moves
+the whole block into `2001..=2999`. They surface a market-core failure
+under a treasury-owned code so callers never observe a raw market-core
+number. The semantic aliasing rules are:
+The `MarketCore*` remapping variants occupy `2029..=2040`. They surface a
 market-core failure under a treasury-owned code so callers never observe a
 raw market-core number. The semantic aliasing rules are:
 
 - `market_core::SlippageExceeded` → `treasury::SlippageExceeded` (via
-  `core_trade`'s numeric path and `CORE_SLIPPAGE_EXCEEDED = 12`).
+  `core_trade`, which compares against `market_core::Error::SlippageExceeded`
+  directly; the hand-copied `CORE_SLIPPAGE_EXCEEDED` constant is gone).
 - `market_core::NotFinal` → `treasury::MarketNotFinal` (via `settle_market`,
   `do_redeem` and `do_claim`).
 - `market_core::NothingToRedeem` and `market_core::AlreadyClaimed` → `0`
   redeemed/claimed, not an error.
+- `market_core::PriceImpactTooHigh` and `market_core::PriceBandExceeded` →
+  one `MarketCoreBreakerTripped` (no caller treats them differently; the
+  backend already classes both as `BREAKER_TRIPPED`).
 
 Everything else surfaces as the specific `MarketCore*` named variant (allowing
-agents to act on it) or as `MarketCoreCallFailed` for the unmapped long tail.
+agents to act on it) or as `MarketCoreCallFailed` for variants no call site
+can reach.
+
+## Market-core classification table (#490)
+
+Every market-core `Error` variant, exhaustively classified in both
+`map_market_core_error` functions. `CallFailed` rows are explicit match arms
+with a comment in the source; they are not a wildcard.
+
+| market-core | code | treasury | resolver | reachable from |
+|---|---:|---|---|---|
+| `NotInitialized` | 1 | `MarketCoreCallFailed` | `MarketCoreNotInitialized` (1115) | resolver `get_config`, `resolve`/`void_market` wiring lookup |
+| `Paused` | 2 | `MarketCorePaused` (110) | `MarketCoreCallFailed` | treasury `create_market`, `buy_v2`, `sell_v2` |
+| `InvalidFee` | 3 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `InvalidAmount` | 4 | `MarketCoreInvalidAmount` (37) | `MarketCoreInvalidAmount` (1052) | both |
+| `InvalidProbability` | 5 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `InvalidCloseTime` | 6 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `MarketNotFound` | 7 | `MarketCoreMarketNotFound` (29) | `MarketCoreMarketNotFound` (1044) | both |
+| `MarketNotOpen` | 8 | `MarketCoreMarketNotOpen` (31) | `MarketCoreMarketNotOpen` (1046) | both |
+| `MarketClosed` | 9 | `MarketCoreMarketClosed` (32) | `MarketCoreMarketClosed` (1047) | both |
+| `NotClosedYet` | 10 | `MarketCoreCallFailed` | `MarketCoreNotClosedYet` (1114) | resolver `resolve` before `close_time` |
+| `NotFinal` | 11 | `MarketCoreNotFinal` (30) | `MarketCoreNotFinal` (1045) | both |
+| `SlippageExceeded` | 12 | `SlippageExceeded` (27) via `core_trade`, else `MarketCoreSlippageExceeded` (39) | `MarketCoreSlippageExceeded` (1054) | both |
+| `InsufficientShares` | 13 | `MarketCoreInsufficientShares` (34) | `MarketCoreInsufficientShares` (1049) | both |
+| `InsufficientLiquidity` | 14 | `MarketCoreInsufficientLiquidity` (33) | `MarketCoreInsufficientLiquidity` (1048) | both |
+| `MarketTooLarge` | 15 | `MarketCoreInvalidMarketParams` (115) | `MarketCoreCallFailed` | treasury `create_market` |
+| `NothingToRedeem` | 16 | `MarketCoreNothingToRedeem` (36) → `0` in settlement | `MarketCoreNothingToRedeem` (1051) | both |
+| `AlreadyClaimed` | 17 | `MarketCoreAlreadyClaimed` (35) → `0` in settlement | `MarketCoreAlreadyClaimed` (1050) | both |
+| `Overflow` | 18 | `MarketCoreOverflow` (38) | `MarketCoreOverflow` (1053) | both |
+| `DeadlineExpired` | 19 | `MarketCoreDeadlineExpired` (111) | `MarketCoreCallFailed` | `agent_buy_v2`, `agent_sell_v2` |
+| `LimitPriceExceeded` | 20 | `MarketCoreLimitPriceExceeded` (112) | `MarketCoreCallFailed` | `_v2` trades |
+| `PriceImpactTooHigh` | 21 | `MarketCoreBreakerTripped` (113) | `MarketCoreCallFailed` | all trades |
+| `PriceBandExceeded` | 22 | `MarketCoreBreakerTripped` (113) | `MarketCoreCallFailed` | all trades |
+| `NoPendingWiring` | 23 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `InvalidWiring` | 24 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `NoPendingAdmin` | 25 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (admin entrypoints) |
+| `PendingAdminExpired` | 26 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (admin entrypoints) |
+| `ObservationTooOld` | 27 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (`observe`/`twap`) |
+| `RedemptionWindowOpen` | 28 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (`finalize_market`) |
+| `RedemptionClosed` | 29 | `MarketCoreRedemptionClosed` (116) | `MarketCoreCallFailed` | non-settlement redeem paths |
+| `NotSupported` | 30 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (legacy markets) |
+| `BatchTooLarge` | 31 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (batch entrypoints) |
+| `CollateralShortfall` | 32 | `MarketCoreCollateralShortfall` (114) | `MarketCoreCallFailed` | buy, create |
+| `InvalidCollateralParams` | 33 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (allow-list setup) |
+| `ResolverMismatch` | 34 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `NoPendingMarketResolver` | 35 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `MarketResolverNotReady` | 36 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `MarketResolverExpired` | 37 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `OldResolverConsentRequired` | 38 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (wiring entrypoints) |
+| `CollateralNotAllowed` | 39 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (allow-list setup) |
+| `MarketClosedOut` | 40 | `MarketCoreCallFailed` | `MarketCoreCallFailed` | never (`finalize_market`/sweep) |
+
+The settlement paths (`settle_on`, `do_redeem`, `do_claim`,
+`sweep_retired`, `claim_pool_remainder`) keep their special cases —
+`NothingToRedeem`/`AlreadyClaimed` → `0`, `NotFinal` → `MarketNotFinal`,
+`RedemptionClosed` → `MarketClosedOut`/finalised — and route everything
+else through the same table instead of the legacy `MarketCoreError` (45),
+which stays in the enum as deprecated ABI.

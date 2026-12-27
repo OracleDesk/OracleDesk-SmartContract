@@ -230,3 +230,18 @@ test("dry-run neither signs nor submits", async () => {
   assert.equal(statusOf(ctx, 1)?.status, "pending");
   assert.ok(events.includes("TRACE_CHAIN_DRY_RUN"));
 });
+
+test("chained publication carries the committed manifest version as an atomic precondition", async () => {
+  const reg = new FakeRegistry();
+  const { ctx } = context();
+  enqueue(ctx, MAKER, 12);
+  const adapter = reg.adapter(MAKER);
+  const original = adapter.publishChainedTraceSigned;
+  adapter.publishChainedTraceSignedWithManifest = async (args) => {
+    assert.equal(args.expected_manifest, 7);
+    const { expected_manifest: _expected, ...legacyArgs } = args;
+    return original(legacyArgs);
+  };
+  await publishChain(ctx, adapter, { ...chained, manifest: { version: 7, hash: hash(7) } });
+  assert.equal(statusOf(ctx, 12)?.status, "published");
+});

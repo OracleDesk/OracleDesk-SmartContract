@@ -42,6 +42,11 @@ export interface RegistryTrace {
   ipfs_cid: string;
   published_at: bigint;
 }
+export interface RegistryManifestRecord {
+  version: number;
+  hash: Buffer | string;
+  uri?: string;
+}
 const actionLabels = {
   CreateMarket: "create_market",
   ProposeMarket: "propose_market",
@@ -106,6 +111,8 @@ export interface RegistryTraceReader {
   market_trace_at?(args: { market_id: bigint; index: bigint }): Promise<{ result: bigint }>;
   /** #299: optional signature_verdict from the registry. */
   signature_verdict?(args: { trace_id: bigint }): Promise<{ result: unknown }>;
+  /** #347: optional until the generated registry binding is regenerated. */
+  trace_manifest?(args: { trace_id: bigint }): Promise<{ result: unknown }>;
 }
 
 /** Extended TraceRecord that carries registry metadata and the sale-time verdict. */
@@ -122,6 +129,20 @@ const MAX_PAGE_LIMIT = 25;
 
 export function actionLabel(action: RegistryAction): string {
   return action.tag === "Other" ? `other:${action.values[0]}` : actionLabels[action.tag];
+}
+
+function normalizeManifestRecord(raw: unknown): { version: number; hash: string; uri?: string } | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  let value = raw as Record<string, unknown>;
+  // Soroban Option values may be represented as Some(value)/None.
+  if (value.tag === "None") return undefined;
+  if (value.tag === "Some" && Array.isArray(value.values)) value = value.values[0] as Record<string, unknown>;
+  if (!value || typeof value !== "object") return undefined;
+  const version = value.version;
+  const rawHash = value.hash;
+  const hash = Buffer.isBuffer(rawHash) ? rawHash.toString("hex") : typeof rawHash === "string" ? rawHash.replace(/^0x/, "") : "";
+  if (!Number.isSafeInteger(version) || Number(version) < 1 || !/^[0-9a-f]{64}$/i.test(hash)) return undefined;
+  return { version: Number(version), hash: hash.toLowerCase(), ...(typeof value.uri === "string" ? { uri: value.uri } : {}) };
 }
 
 function toTraceListEntry(traceId: string, trace: RegistryTrace): TraceListEntry {
@@ -230,6 +251,15 @@ export class RegistryTraceRepository implements TraceRepository, TraceListReposi
           // Signature verdict unavailable; verdict stays undefined
         }
       }
+      let manifest: { version: number; hash: string; uri?: string } | undefined;
+      if (this.reader.trace_manifest) {
+        try {
+          manifest = normalizeManifestRecord((await this.reader.trace_manifest({ trace_id: id })).result);
+        } catch {
+          // Old registry WASM or an unavailable optional view: keep the record
+          // explicitly unbound; v3 verification must fail closed.
+        }
+      }
       return {
         traceId,
         ipfsCid: result.ipfs_cid,
@@ -238,6 +268,7 @@ export class RegistryTraceRepository implements TraceRepository, TraceListReposi
         verdict,
         marketId: result.market_id,
         agent: result.agent,
+        ...(manifest ? { manifest } : {}),
       };
     } catch (e) {
       // #328: only the contract's TraceNotFound (3005) means "absent".
@@ -416,5 +447,9 @@ export async function createRegistryTraceRepository(
     },
     market_trace_count: (args) => client.market_trace_count(args),
     market_trace_at: async (args) => unwrap(await client.market_trace_at(args)),
+    trace_manifest: async (args) => {
+      const manifestClient = client as unknown as { trace_manifest: (input: { trace_id: bigint }) => Promise<{ result: { isErr(): boolean; unwrapErr(): { message: string }; unwrap(): unknown } }> };
+      return unwrap(await manifestClient.trace_manifest(args));
+    },
   });
 }

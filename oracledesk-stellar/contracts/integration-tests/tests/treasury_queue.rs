@@ -5,7 +5,7 @@
 use integration_tests::treasury;
 use integration_tests::world::{World, USDC};
 use soroban_sdk::{
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
     Address, IntoVal,
 };
 
@@ -65,6 +65,17 @@ fn queued_withdrawal_is_drained_by_settle_market() {
 
     // The seeded admin withdraws first and takes most of the idle
     // collateral, so only part of Alice's withdrawal can be paid at once.
+    //
+    // Both holders minted in epoch 0, and #489 locks the minting epoch and
+    // the one after it: close two epochs (permissionless, marks are fresh
+    // from the buys above) and put the clock back so the rest of the test
+    // runs on its original timeline.
+    let t = w.env.ledger().timestamp();
+    w.env.ledger().set_timestamp(t + 3_600);
+    w.treasury.close_epoch();
+    w.env.ledger().set_timestamp(t + 7_200);
+    w.treasury.close_epoch();
+    w.env.ledger().set_timestamp(t);
     let admin_shares = w.treasury.shares_of(&w.admin);
     as_user!(
         &w,

@@ -1,6 +1,6 @@
 import { inventoryOf, type InventoryInput } from "../../core/inventory.js";
 import { planHedge, type HedgeConfig, type PricePolicyView } from "../../core/hedge.js";
-import { buildTrace, type TraceStore } from "../../core/trace.js";
+import { buildRuntimeTrace, type TraceStore } from "../../core/trace.js";
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
 import { recordPendingTrace, traceKey, TRACES, type PendingTrace } from "./traces.js";
@@ -9,6 +9,7 @@ import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 export interface InventoryCandidate {
   marketId: bigint;
   closeTime: bigint;
+  ledgerSequence: number;
   pool: InventoryInput["pool"];
   position: InventoryInput["position"];
   lpOwned: boolean;
@@ -16,12 +17,13 @@ export interface InventoryCandidate {
   costBasis: bigint;
 }
 export interface InventoryDeps {
-  adapter: Pick<StellarAdapter, "mode" | "agent" | "getAgent" | "getMarket" | "treasuryPosition" | "marketValuation" | "agentBuyV2" | "agentSellV2" | "publishTrace">;
+  adapter: Pick<StellarAdapter, "mode" | "agent" | "getAgent" | "getMarket" | "treasuryPosition" | "marketValuation" | "agentBuyV2" | "agentSellV2" | "publishTrace" | "latestLedgerSequence">;
   traceStore: TraceStore;
   /** #349: chained + signed publishing; absent means legacy. */
   traceChain?: TraceChainConfig;
   candidates: () => Promise<InventoryCandidate[]>;
   treasury: string;
+  contracts: { marketCore: string; treasury: string };
   caps: () => Promise<{ maxTrade: bigint; maxMarket: bigint; maxDaily: bigint; dailyUsed: bigint; dailyHeadroom?: bigint; availableCapital?: bigint; marketExposure?: (id: bigint) => Promise<bigint> }>;
   policy: PricePolicyView;
   hedge: Omit<HedgeConfig, "nowSecs" | "closeTimeSecs" | "feeBps">;
@@ -48,13 +50,32 @@ export async function inventoryTick(deps: InventoryDeps, ctx: TaskContext): Prom
         maxDaily: caps.maxDaily, dailyUsed: caps.dailyUsed, dailyHeadroom: caps.dailyHeadroom, availableCapital: caps.availableCapital ?? 0n,
       }, deps.policy, { ...deps.hedge, nowSecs: Math.floor(ctx.now() / 1000), closeTimeSecs: Number(c.closeTime), feeBps: c.pool.feeBps });
       if (action.kind === "none") { ctx.log.info("INVENTORY_NO_HEDGE", { market: c.marketId, reason: action.reason }); return; }
-      const built = buildTrace({ agent: "trader", marketId: Number(c.marketId), action: action.kind, reasoning: "bounded inventory hedge", inputs: { before: inv, action, band: deps.hedge } });
+      const deadline = BigInt(Math.floor(ctx.now() / 1000) + deps.deadlineSecs);
+      const total = c.pool.reserveYes + c.pool.reserveNo;
+      const priceYesBps = total > 0n ? Number((c.pool.reserveNo * 10_000n) / total) : 0;
+      const nowSecs = Math.floor(ctx.now() / 1000);
+      const order = action.kind === "buy"
+        ? { outcome: action.outcome.toLowerCase(), collateralIn: action.collateralIn.toString(), minSharesOut: action.minSharesOut.toString() }
+        : { outcome: action.outcome.toLowerCase(), sharesIn: action.maxSharesIn.toString(), minCollateralOut: action.collateralOut.toString() };
+      const built = buildRuntimeTrace({
+        agent: "trader", marketId: String(c.marketId), action: action.kind,
+        reasoning: "bounded inventory hedge",
+        inputs: {
+          marketId: String(c.marketId), ledgerSequence: c.ledgerSequence, ledgerCloseTime: nowSecs,
+          reserveYes: c.pool.reserveYes.toString(), reserveNo: c.pool.reserveNo.toString(),
+          feeBps: Number(c.pool.feeBps), priceYesBps,
+          fairValue: { bps: priceYesBps, source: "inventory_pool", observedAt: nowSecs },
+          order, contracts: deps.contracts,
+          extensions: { before: inv, action, band: deps.hedge, pool: c.pool },
+        },
+      }, deps.traceChain?.manifest);
       const stored = await deps.traceStore.put(built.hash, built.json);
       if (deps.adapter.mode === "live") {
-        // The hedge trades only once its trace is on-chain.
+        // The hedge trades only once its trace is on-chain. #479: the trace
+        // publish inherits the trade's priority and deadline.
         const pending = { agent: deps.adapter.agent, marketId: c.marketId, action: action.kind, traceHash: built.hash, cid: stored.cid };
         recordPendingTrace(ctx, pending);
-        await publishChain(ctx, deps.adapter, deps.traceChain);
+        await publishChain(ctx, deps.adapter, deps.traceChain, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
         const status = ctx.state.get<PendingTrace>(TRACES, traceKey(pending))?.status;
         if (status !== "published") {
           ctx.log.warn("INVENTORY_TRACE_NOT_PUBLISHED", { market: c.marketId, status });
@@ -62,10 +83,9 @@ export async function inventoryTick(deps: InventoryDeps, ctx: TaskContext): Prom
         }
       }
       if (deps.dryRun) return;
-      const deadline = BigInt(Math.floor(ctx.now() / 1000) + deps.deadlineSecs);
       await ctx.submit(async () => action.kind === "buy"
         ? deps.adapter.agentBuyV2({ market_id: c.marketId, outcome: { tag: action.outcome, values: undefined }, collateral_in: action.collateralIn, min_shares_out: action.minSharesOut, limit_price_bps: action.limitPriceBps, deadline })
-        : deps.adapter.agentSellV2({ market_id: c.marketId, outcome: { tag: action.outcome, values: undefined }, collateral_out: action.collateralOut, max_shares_in: action.maxSharesIn, limit_price_bps: action.limitPriceBps, deadline }), `inventory:${c.marketId}`);
+        : deps.adapter.agentSellV2({ market_id: c.marketId, outcome: { tag: action.outcome, values: undefined }, collateral_out: action.collateralOut, max_shares_in: action.maxSharesIn, limit_price_bps: action.limitPriceBps, deadline }), `inventory:${c.marketId}`, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
     });
   }
 }

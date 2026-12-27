@@ -90,6 +90,7 @@ export type X402ErrorKind =
   | "trace_too_large"
   | "trace_hash_mismatch"
   | "trace_invalid_json"
+  | "trace_manifest_mismatch"
   | "ledger_unavailable"
   | "payment_conflict"
   | "verdict_refused"
@@ -111,6 +112,7 @@ export const X402_ERROR_KINDS: readonly X402ErrorKind[] = [
   "trace_too_large",
   "trace_hash_mismatch",
   "trace_invalid_json",
+  "trace_manifest_mismatch",
   "ledger_unavailable",
   "payment_conflict",
   "verdict_refused",
@@ -133,6 +135,7 @@ export const X402_ERROR_STATUS: Record<X402ErrorKind, number> = {
   trace_too_large: 502,
   trace_hash_mismatch: 502,
   trace_invalid_json: 502,
+  trace_manifest_mismatch: 502,
   ledger_unavailable: 503,
   payment_conflict: 409,
   verdict_refused: 410,
@@ -156,6 +159,7 @@ const MESSAGES: Record<X402ErrorKind, string> = {
   trace_too_large: "Trace content exceeds the size limit",
   trace_hash_mismatch: "Trace failed on-chain hash verification",
   trace_invalid_json: "Trace content is not valid JSON",
+  trace_manifest_mismatch: "Trace manifest does not match the registry commitment",
   ledger_unavailable: "Payment ledger unavailable",
   payment_conflict: "Payment conflicts with an existing purchase",
   verdict_refused: "Trace verdict refused",

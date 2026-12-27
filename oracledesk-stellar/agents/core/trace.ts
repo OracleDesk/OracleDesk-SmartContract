@@ -10,6 +10,20 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
+import { canonicalize } from "@oracledesk/core/canonical";
+
+export {
+  canonicalize,
+  hashTrace,
+  commitmentFor,
+  COMMIT_DOMAIN_TAG,
+} from "@oracledesk/core/canonical";
+export {
+  DECISION_DOMAIN,
+  decisionHash,
+  decisionHashBuy,
+  decisionHashSell,
+} from "@oracledesk/core/decision";
 
 export type AgentRole = "market-maker" | "trader";
 
@@ -97,10 +111,16 @@ export const DEFAULT_ACTION_GRACE_SECS = 3_600n;
  * (retrying the same trace is pointless). Mirrors the registry `Error` enum.
  */
 export const TERMINAL_TRACE_ERRORS = {
+  3004: "AgentNotRegistered",
+  3006: "EmptyAction",
+  3007: "EmptyCid",
   3016: "UnknownMarket",
   3017: "MarketRequired",
   3018: "ProposalMustUseNoMarket",
   3019: "UseCanonicalAction",
+  3028: "AgentNotActive",
+  3029: "ActionTooLong",
+  3030: "CidTooLong",
   3050: "MarketClosed",
   3051: "MarketNotFinal",
   3052: "NotMarketCreator",
@@ -108,6 +128,9 @@ export const TERMINAL_TRACE_ERRORS = {
   3054: "MarketNotClosed",
   3055: "UnknownOtherAction",
 } as const;
+
+/** Terminal errors that mean the *agent* itself is unusable, not just this trace. */
+export const AGENT_LEVEL_TRACE_ERRORS: ReadonlySet<TraceRejection> = new Set(["AgentNotRegistered", "AgentNotActive"]);
 
 export type TraceRejection = (typeof TERMINAL_TRACE_ERRORS)[keyof typeof TERMINAL_TRACE_ERRORS];
 
@@ -218,6 +241,8 @@ export type TraceActionV2 =
   | "buy"
   | "sell"
   | "create_market"
+  | "propose_market"
+  | `other:${string}`
   | "inventory_rebalance"
   | "risk_reject"
   | "skip"
@@ -304,36 +329,6 @@ export type ReasoningTraceV2 =
   | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: "risk_reject"; reasoning: string; inputs: RiskRejectInputs; timestamp: number }
   | { schemaVersion: 2; agent: AgentRole; marketId: string | null; action: Exclude<TraceActionV2, "buy" | "sell" | "create_market" | "inventory_rebalance" | "risk_reject">; reasoning: string; inputs: Record<string, unknown>; timestamp: number };
 
-/**
- * Deterministic JSON encoding: object keys sorted recursively, no
- * insignificant whitespace. Arrays keep their given order (order is
- * significant there). This must stay byte-for-byte stable over time —
- * changing it changes every future trace's hash relative to past ones, so
- * treat it as part of the public interface, not an implementation detail.
- */
-export function canonicalize(value: unknown): string {
-  return JSON.stringify(sortKeysDeep(value));
-}
-
-function sortKeysDeep(value: unknown): unknown {
-  // JSON has no bigint literal; stringify it explicitly rather than
-  // letting JSON.stringify throw. Traces regularly carry stroop amounts.
-  if (typeof value === "bigint") return value.toString();
-  if (Array.isArray(value)) return value.map(sortKeysDeep);
-  if (value !== null && typeof value === "object") {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
-    }
-    return sorted;
-  }
-  return value;
-}
-
-export function hashTrace(trace: ReasoningTrace): string {
-  return createHash("sha256").update(canonicalize(trace)).digest("hex");
-}
-
 export interface BuiltTrace {
   trace: ReasoningTrace;
   json: string;
@@ -344,6 +339,35 @@ export function buildTrace(input: Omit<ReasoningTrace, "timestamp"> & { timestam
   const trace: ReasoningTrace = { ...input, timestamp: input.timestamp ?? Math.floor(Date.now() / 1000) };
   const json = canonicalize(trace);
   return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
+}
+
+export type ReasoningTraceV3 = ReasoningTraceV2 extends infer T
+  ? T extends { schemaVersion: 2 }
+    ? Omit<T, "schemaVersion"> & {
+        schemaVersion: 3;
+        manifest: { version: number; hash: string };
+      }
+    : never
+  : never;
+
+export type RuntimeTraceInput = ReasoningTraceV2 extends infer T
+  ? T extends { schemaVersion: 2 }
+    ? Omit<T, "schemaVersion" | "timestamp"> & {
+        timestamp?: number;
+      }
+    : never
+  : never;
+
+export type TraceV3Input = RuntimeTraceInput extends infer T
+  ? T extends object
+    ? T & { manifest: { version: number; hash: string } }
+    : never
+  : never;
+
+export interface BuiltTraceV3 {
+  trace: ReasoningTraceV3;
+  json: string;
+  hash: string;
 }
 
 export interface BuiltTraceV2 {
@@ -397,12 +421,38 @@ export function buildTraceV2(
   return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
 }
 
+/** Build a v3 trace that commits to the registry manifest version and hash. */
+export function buildTraceV3(input: TraceV3Input): BuiltTraceV3 {
+  const { manifest, ...base } = input;
+  if (!Number.isSafeInteger(manifest.version) || manifest.version < 1 || !/^[0-9a-f]{64}$/i.test(manifest.hash)) {
+    throw new TypeError("trace manifest requires a positive version and a 32-byte hex hash");
+  }
+  // Reuse v2's semantic checks without changing the v1/v2 canonical encodings.
+  const v2 = buildTraceV2(base);
+  const trace = {
+    ...v2.trace,
+    schemaVersion: 3 as const,
+    manifest: { version: manifest.version, hash: manifest.hash.toLowerCase() },
+  } as ReasoningTraceV3;
+  const json = canonicalize(trace);
+  return { trace, json, hash: createHash("sha256").update(json).digest("hex") };
+}
+
 /**
  * Where a built trace's JSON is persisted before its CID goes on-chain.
  * `LocalTraceStore` is the dry-run/dev default (writes under a local
  * directory); a real deployment swaps in an IPFS-pinning implementation of
  * this same interface without touching any calling code.
  */
+
+/** Runtime trace builder: v3 is mandatory once a manifest is committed. */
+export function buildRuntimeTrace(
+  input: RuntimeTraceInput,
+  manifest?: { version: number; hash: string },
+): BuiltTraceV2 | BuiltTraceV3 {
+  return manifest ? buildTraceV3({ ...input, manifest }) : buildTraceV2(input);
+}
+
 export interface TraceStore {
   put(hash: string, json: string): Promise<{ cid: string }>;
 }
@@ -425,34 +475,6 @@ export class LocalTraceStore implements TraceStore {
 // ─── Commit-reveal (#51) ─────────────────────────────────────────────────────
 
 /**
- * Domain tag for trace commitments. Must match `COMMIT_DOMAIN_TAG` in
- * contracts/reasoning-registry/src/lib.rs byte-for-byte; the shared golden
- * vector in trace.test.ts and the Rust tests keeps the two from drifting.
- */
-export const COMMIT_DOMAIN_TAG = "oracledesk.trace.commit.v1";
-
-function hex32(value: string, name: string): Buffer {
-  const normalized = value.toLowerCase().replace(/^0x/, "");
-  if (!/^[0-9a-f]{64}$/.test(normalized)) {
-    throw new Error(`${name} must be 32 bytes of hex`);
-  }
-  return Buffer.from(normalized, "hex");
-}
-
-/**
- * Commitment the agent records before acting:
- * `sha256(COMMIT_DOMAIN_TAG || trace_hash || salt)`, as lowercase hex. It
- * fixes the trace content without revealing it until `reveal_trace`.
- */
-export function commitmentFor(hashHex: string, saltHex: string): string {
-  return createHash("sha256")
-    .update(Buffer.from(COMMIT_DOMAIN_TAG, "utf8"))
-    .update(hex32(hashHex, "trace hash"))
-    .update(hex32(saltHex, "salt"))
-    .digest("hex");
-}
-
-/**
  * A fresh 32-byte random salt (hex). It must be random and full-length: a
  * short or predictable salt lets anyone brute-force the trace hash from
  * known trace templates. Keep it — losing it makes the reveal impossible.
@@ -460,8 +482,6 @@ export function commitmentFor(hashHex: string, saltHex: string): string {
 export function newSalt(): string {
   return randomBytes(32).toString("hex");
 }
-
-export const DECISION_DOMAIN = "oracledesk.decision.v1";
 
 export type DecisionAction = "buy" | "sell" | "create_market";
 
@@ -473,81 +493,5 @@ export interface DecisionHashArgs {
   bound: bigint;
   limitPriceBps: number;
   deadline: bigint;
-}
-
-function u64be(value: bigint): Buffer {
-  if (value < 0n || value > 0xffff_ffff_ffff_ffffn) throw new Error("u64 out of range");
-  const out = Buffer.alloc(8);
-  out.writeBigUInt64BE(value);
-  return out;
-}
-
-function u32be(value: number): Buffer {
-  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) throw new Error("u32 out of range");
-  const out = Buffer.alloc(4);
-  out.writeUInt32BE(value);
-  return out;
-}
-
-function i128be(value: bigint): Buffer {
-  const max = (1n << 128n) - 1n;
-  if (value < -(1n << 127n) || value > max) throw new Error("i128 out of range");
-  const unsigned = value < 0n ? value + (1n << 128n) : value;
-  const out = Buffer.alloc(16);
-  out.writeBigUInt64BE(unsigned >> 64n, 0);
-  out.writeBigUInt64BE(unsigned & 0xffff_ffff_ffff_ffffn, 8);
-  return out;
-}
-
-export function decisionHash(args: DecisionHashArgs): string {
-  const actionTags: Record<DecisionAction, number> = { buy: 2, sell: 3, create_market: 4 };
-  return createHash("sha256")
-    .update(Buffer.from(DECISION_DOMAIN, "utf8"))
-    .update(u64be(args.marketId))
-    .update(u32be(actionTags[args.action]))
-    .update(u32be(args.outcomeTag ?? 0))
-    .update(i128be(args.amount))
-    .update(i128be(args.bound))
-    .update(u32be(args.limitPriceBps))
-    .update(u64be(args.deadline))
-    .digest("hex");
-}
-
-export function decisionHashBuy(args: {
-  marketId: bigint;
-  outcome: "Yes" | "No";
-  collateralIn: bigint;
-  minSharesOut: bigint;
-  limitPriceBps: number;
-  deadline: bigint;
-}): string {
-  return decisionHash({
-    marketId: args.marketId,
-    action: "buy",
-    outcomeTag: args.outcome === "Yes" ? 0 : 1,
-    amount: args.collateralIn,
-    bound: args.minSharesOut,
-    limitPriceBps: args.limitPriceBps,
-    deadline: args.deadline,
-  });
-}
-
-export function decisionHashSell(args: {
-  marketId: bigint;
-  outcome: "Yes" | "No";
-  collateralOut: bigint;
-  maxSharesIn: bigint;
-  limitPriceBps: number;
-  deadline: bigint;
-}): string {
-  return decisionHash({
-    marketId: args.marketId,
-    action: "sell",
-    outcomeTag: args.outcome === "Yes" ? 0 : 1,
-    amount: args.collateralOut,
-    bound: args.maxSharesIn,
-    limitPriceBps: args.limitPriceBps,
-    deadline: args.deadline,
-  });
 }
 
