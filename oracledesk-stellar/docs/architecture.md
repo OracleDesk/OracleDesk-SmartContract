@@ -1054,10 +1054,10 @@ Every `DataKey` variant maps to exactly one class in
 | Class | Keys | Target |
 | --- | --- | --- |
 | `Identity` | `Agent`, `AgentHead`, `AgentSigningKeys`, `KeyToAgent`, `SigningKeyHistory*`, `KeyRevocation`, `Consumer`, `AgentConsumer*`, `AgentDefaultConsumer`, `AgentMissedRevealCount` | `long_lived_target` (365 d, clamped to `max_ttl`) |
-| `Audit` | `Trace`, `TraceLedger`, `TraceDecision`, `TraceLink`, `TraceSignature`, `TraceConsumer`, `Consumed`, `Flag`, `FlagHistory*`, `AgentTrace(seq)`, `MarketClose` | `audit_target(close_time)`; `long_lived_target` for `NO_MARKET` traces |
+| `Audit` | `Trace`, `TraceLedger`, `TraceDecision`, `TraceLink`, `TraceSignature`, `TraceConsumer`, `Consumed`, `Flag`, `FlagHistory*` (16-slot ring), `AvailState`, `AvailHistory*` (8-slot ring), `AvailabilityFlag`, `AvailabilityToggle`, `TraceLate`, `TraceRevealedLate`, `AgentTrace(seq)`, `MarketClose` | `audit_target(close_time)`; `long_lived_target` for `NO_MARKET` traces |
 | `Index` | `MarketTrace*`, `AgentTraceAt`/`Count`, `MarketActionTrace*`, `KeyTraceAt`/`Count`, `AgentBatch*`, `AgentCommit*` | `max(existing TTL, target of the trace written)` |
-| `Batch` | `Batch`, `BatchConsumer`, `TraceCommit` | `long_lived_target` |
-| `Instance` | `Admin`, `PendingAdmin`, `NextId`, `NextBatchId`, `MarketCore`, `ConsumerScoping` | `ttl::bump_instance` on every mutating entrypoint |
+| `Batch` | `Batch`, `BatchConsumer`, `TraceCommit`, `CommitMissed`, `CommitChained` | `long_lived_target` |
+| `Instance` | `Admin`, `PendingAdmin`, `NextId`, `NextBatchId`, `MarketCore`, `ConsumerScoping`, `ActionGrace`, `OtherActions`, `MissedRevealLimit` | `ttl::bump_instance` on every mutating entrypoint |
 
 `audit_target(close_time) = (close_time − now + SETTLEMENT_HORIZON_SECS +
 AUDIT_MARGIN_SECS) / 5 s`, clamped to `max_ttl()`, with `AUDIT_MARGIN_SECS =
@@ -1469,6 +1469,11 @@ Independent FPMM pools can price related markets inconsistently. With
   the first leg is sold back with `agent_sell`, otherwise the second leg is
   bought. Every step is journaled before and after submission in
   `ARB_JOURNAL_FILE`, and the next run finishes or unwinds any plan a crash
+  Every leg and unwind is submitted through `agent_buy_v2` / `agent_sell_v2`
+  with a per-leg `limit_price_bps` from the plan's profit budget and a
+  ledger-time deadline; leg two is re-sized from leg one's actual fill, and
+  the unwind is price-bounded (`ARB_UNWIND_FLOOR_BPS`, deferring rather than
+  dumping). See docs/agent-runtime.md, "Arbitrage execution bounds" (#368).
   interrupted, settling ambiguous submissions from the treasury's positions.
   A trace with the relation, graph hash, snapshots, plan and leg results is
   published when a plan completes or is unwound. Dry-run only plans and logs.
@@ -1522,6 +1527,138 @@ Known limits: the void payout rounds down, so one unit of dust per void can stay
   deployments (this repo's or a fork's) from trading against the same
   market-core markets; the treasury's caps bound one agent deployment's own
   risk, not systemic market behavior.
+
+## Void refund policies (#21)
+
+`void_market` has always refunded every share at half a set (`Settlement::Void`,
+floor division, so a void never overpays). That is the right default for a
+question that turns out to be unanswerable *before anything is known*, but it is
+the wrong number for a market voided after the event it described: a holder who
+bought Yes at 90 cents on the dollar and is paid 50 has lost 40 to a decision
+they had no part in. Markets may now choose which of the two they owe.
+
+- `VoidPolicy { HalfPerShare, CostBasis }`, stored per market under
+  `DataKey::VoidPolicy(u64)`. **Absent means `HalfPerShare`.** Every market
+  created before this change, and every caller of `create_market`, is
+  therefore bit-for-bit unchanged: no field was added to `Market` or `Position`,
+  and `create_market`'s signature is untouched. A creator that wants the other
+  policy calls `create_market_with_policy(...)`, which is the same entrypoint
+  plus a trailing policy argument. Adding an optional trailing argument to
+  `create_market` itself would have changed the XDR signature every consumer
+  (including the sha256-pinned `market_core.wasm` vendored in resolver and
+  treasury, and `packages/bindings`) decodes, so it is not what happened here.
+- **Cost basis is a sidecar, not a field.** `DataKey::CostBasis(u64, Address)`
+  holds one holder's signed net collateral flow into that market, and
+  `DataKey::BasisTotal(u64)` holds the sum of the *positive* bases. Both are
+  updated by the code paths that already move a position, and only when the
+  market's policy is `CostBasis` (otherwise `add_basis`/`clear_basis` return
+  immediately, so a `HalfPerShare` market never writes either key):
+
+  | Path | Basis delta |
+  | --- | --- |
+  | creator seed (`create_market`) | `+seed_amount` |
+  | `buy` / `buy_v2` | `+q.net` (collateral in, after fee) |
+  | `sell` / `sell_v2` | `-q.gross` (collateral out, before fee) |
+  | `transfer_position` | sliced from the sender, added to the receiver |
+  | `redeem` | entry removed (the position is gone) |
+
+  A **partial sell reduces basis by `q.gross`, not proportionally.** That is
+  what keeps the global identity exact, because the pool's `sets_minted` drops
+  by precisely the same `q.gross`. Consequence, and it looks wrong until you
+  meet it: a holder who takes out more than they paid in — selling creator seed
+  shares, or buying cheap and selling into a spike — carries a **negative**
+  basis, and a negative basis refunds **0** at void even though the holder still
+  holds shares. They kept their money out of the pool; the pool is not their
+  counterparty. `get_cost_basis(market_id, holder)` exposes the number so nobody
+  has to guess from a token balance.
+
+- **The formula** is pure (`math::cost_basis_refund`), so it is testable without
+  a chain:
+  `refund_h = floor(basis_h * pot / basis_total)` clamped to
+  `[0, basis_h]`, where `pot == m.sets_minted` at void time and `basis_total`
+  sums only positive bases. The LP then receives
+  `math::cost_basis_lp_residual(pot, basis_total) = pot − min(basis_total, pot)`.
+  Together these pay `min(basis_total, pot)` to holders plus the remainder to
+  the LP, exactly the pot: **`Σ holder payouts + LP residual ≤ sets_minted`**,
+  which is the property the randomized Rust test
+  (`cost_basis_void_solvent_under_random_sequences`) asserts over arbitrary
+  buy/sell/transfer sequences.
+- **Rounding and the dust bound.** Every holder payout floors, so no holder is
+  ever overpaid and the pot can never be overdrawn. The shortfall is strictly
+  less than one unit per holder with a positive basis — i.e. `< H` stroops for a
+  market with `H` such holders — and it stays in the pool as the LP residual
+  (it is included in `pot − min(basis_total, pot)`), not burned. A `pot` of 0
+  pays nobody; a `basis_total` of 0 pays the LP the whole pot.
+- **Order independence.** `void_market` freezes `VoidSnapshot { pot, basis_total }`
+  once and emits `CostBasisVoidSnapshotted`. Every later `redeem` and
+  `claim_pool_remainder` pays from that snapshot and never from live storage, so
+  the order in which holders redeem cannot change anyone's amount (tested:
+  A-B-C vs C-B-A). This matters because the *first* redemption of a void market
+  would otherwise alter `basis_total` for the second.
+- **Treasury note.** `reserve_capacity` and the treasury's own exposure
+  accounting are unaffected — the void pot is the market's collateral either
+  way. But a treasury `redeem` against a `CostBasis` market returns a different
+  amount than against a `HalfPerShare` one, and treasury's
+  `agent_create_market` keeps `HalfPerShare` (see `docs/STATUS.md`); switching
+  an agent's markets over is a deliberate later decision, not a side effect of
+  this change.
+
+## Early close and the late-trade window (#22)
+
+A "Will X happen by D?" market keeps trading until `D` even after `X` has
+happened. Anyone faster than the repricing crowd buys the now-known outcome at a
+stale price and the LP absorbs the difference; `resolve` could not help, because
+it required `now >= close_time`. Trading may now end at the event instead of at
+the deadline.
+
+- **Effective close.** `effective_close = min(close_time, early_close)`, where
+  `early_close` is `DataKey::EarlyClose(u64)` — an `Option<u64>` sidecar, absent
+  for every market that was never halted. `assert_tradable` (so `buy`/`sell` and
+  `buy_v2`/`sell_v2`), `resolve`, and the resolver's attestation gate all read
+  through it; `close_time` itself remains the *nominal* close, because `Market`
+  is frozen and consumers that decode it must keep seeing the same bytes.
+  `get_market` is unchanged; the real date is `get_effective_close`.
+- **Halting.** `halt_trading(market_id, effective_at)` is resolver-only (same
+  `require_resolver` as `resolve`/`void_market`), requires the market to be
+  `Open`, allows exactly one halt per market, and accepts only
+  `close_time >= effective_at >= now − MAX_BACKDATE_SECS`. A halt records a fact,
+  so it can neither schedule a future close (`effective_at > now`) nor push one
+  later. `MAX_BACKDATE_SECS` is 7 days — the same window `SIGNER_GRACE_SECS`
+  already grants late signers before the guardian may void an unresponsive
+  market, so a halt cannot reach back further than the period in which late
+  trading is already tolerated. Anything older would be un-attestable anyway.
+- **The agreed policy for trades in `[effective_at, halted_at)` is *accept and
+  disclose*.** They happened, they settled, and reverting them would mean
+  clawing back transfers that other parties already relied on, which #22 lists
+  as a non-goal. `TradingHalted` therefore publishes the whole window in one
+  event — `effective_at`, `halted_at`, `close_time`, `last_trade_at` — so the
+  backend can flag and reprice exactly the trades that landed at a price the
+  event says is stale. `DataKey::LastTrade(u64)` is written by `do_buy`/`do_sell`
+  after every check that can fail, so `last_trade_at` is anchored to an accepted
+  on-chain trade rather than to an indexer's opinion. The rejected alternative —
+  *void-if-late*, voiding the market when `last_trade_at > effective_at + grace`
+  — is the reason `LateTradePolicy::VoidIfLate` exists and is registerable today:
+  a creator may commit to it, and nothing acts on it yet. See
+  `docs/adr/0001-resolution-commitment.md` for why, and for the threat model.
+- **Who may halt, and how far.** The resolver, not the creator and not the
+  fastest caller: `register_signer_early_close_spec` (a commitment that includes
+  the early-close authority), `propose_early_close` votes from the market's
+  existing signer group, `early_close_threshold` agreement opens an
+  `EarlyCloseProposed` dispute window during which the guardian may
+  `cancel_early_close` (clearing the proposal *and* the votes), and
+  `finalize_early_close` — permissionless, like `finalize_signers` — asks
+  market-core to halt. Freezing a market is never easier than resolving it:
+  `early_close_threshold >= SignerConfig.threshold` is validated at registration.
+- **Adoption limit, stated rather than hidden.** `finalize_early_close` calls
+  `halt_trading` by name through `env.try_invoke_contract`, because the
+  `market_core.wasm` vendored in `contracts/resolver/` is pinned by sha256 and
+  predates the method, so it is absent from the generated client's spec. Against
+  that blob `finalize_early_close` returns `HaltRejected` and writes nothing,
+  leaving the proposal cancellable; against a core that has the export the same
+  code works unchanged. Re-rendering the pinned blob (and `create_market` in
+  `packages/bindings`) is a `make build` step for someone with a working
+  stellar-cli, not something this change can fake by editing a binary.
+
 - MAX_SETS griefing via `split`: an attacker can split up to `MAX_SETS` and
   block further `buy` calls (`MarketTooLarge`) at the cost of locking that
   much collateral, then merge out risk-free. See the split/merge section
@@ -1652,6 +1789,52 @@ no registry verdict was taken at sale.
 Golden vectors (including negative ones) live in
 `docs/vectors/x402-receipt-v1.json`, generated by `x402/receipt-vectors.ts`.
 
+### x402 entitlement tokens (#535)
+
+Daily-pass holders (users who paid through `POST /traces/:id/unlock` in the
+Backend) receive a compact EdDSA JWS from `OracleDesk-Backend` and present it
+in `X-OracleDesk-Entitlement` to the x402 trace route. This avoids a second
+payment while keeping the verified-load and verdict-policy path intact.
+
+**Token format** (Backend `src/services/entitlement/token.service.ts`):
+compact three-part JWS, header `{ alg: "EdDSA", typ: "JWT", kid }`, claims
+`{ iss, aud, sub, traceId, onChainTraceId, jti, iat, exp, nbf? }`. Lifetime is
+`ENTITLEMENT_TOKEN_TTL_SECONDS` (default 300 s), capped to pass expiry.
+
+**x402 verification** (`x402/entitlement.ts`, `EntitlementVerifier`):
+
+1. Algorithm is checked before any key lookup; only `EdDSA` is accepted.
+2. JWKS is fetched from `X402_ENTITLEMENT_JWKS_URL`, cached for
+   `X402_ENTITLEMENT_JWKS_TTL_SECS` (300 s). A cache miss on an unknown `kid`
+   triggers one refresh gated by a 30 s floor; a failed fetch keeps the last
+   good JWKS and never poisons the cache.
+3. Signature verified with `node:crypto` `verify(null, ...)` against the
+   Ed25519 JWK. Algorithm confusion (`HS256`, `none`) is impossible because the
+   algorithm is taken only from the JWT header, never from the JWK.
+4. `exp` / `nbf` with clock-skew tolerance, then `iss`, `aud`, and the route's
+   on-chain trace id matched against `onChainTraceId` (not `traceId`). A `null`
+   `onChainTraceId` returns `no_onchain_trace`.
+5. Revocation read from `entitlement:revoked:<jti>` in the shared store (the
+   Backend writes these on token invalidation). Any store error **fails closed**
+   (`revocation_unavailable`).
+6. Per-`jti` delivery cap (`X402_ENTITLEMENT_MAX_USES`, default 5) using
+   `SharedStore.incr` with TTL until `exp`.
+
+**Verdict policy.** An entitled request passes through `loadVerifiedTrace` and
+the same `enforceVerdict` helper used by paid deliveries; a `Flagged` trace is
+refused identically in both paths.
+
+**Response.** `X-OracleDesk-Access: entitlement`, no `PAYMENT-RESPONSE`, no
+receipt. A refused entitlement returns 401 (or 503 for store/JWKS failures
+with `Retry-After: 5`) and never silently falls back to a 402 charge.
+
+**Production constraint.** `X402_STORE=redis` is required when entitlements
+are enabled in `NODE_ENV=production`; the memory store cannot see Backend
+revocations and the startup check enforces this (references #343).
+
+**Metric.** `x402_entitlement_total{outcome}` with a closed label set
+(`ok` plus all `EntitlementFailure` values). See [`x402/README.md`](../x402/README.md#entitlement-tokens-535).
+
 ### On-chain reconciliation (#300)
 
 At claim time the ledger persists the auth nonces, payer address, expiration
@@ -1772,4 +1955,44 @@ hash and flags are otherwise valid. The resolver is read as market-core's
 current `get_config().resolver`. Committee membership is checked against the
 market's bound epoch at publish time. Batched (Merkle) traces are not checked
 per leaf.
+
+### Commit-reveal traces (#316, #505, #506)
+
+An agent can commit to a trace before acting (`commit_trace` /
+`commit_chained_trace`, `commitment = sha256("oracledesk.trace.commit.v1" ||
+trace_hash || salt)`) and reveal it later. A commit carries a
+`reveal_deadline` (default 24 h after commit, at most
+`MAX_REVEAL_DEADLINE_SECS` = 182.5 days, so the long-lived `TraceCommit` entry
+is still live for at least half a year after its deadline).
+
+**Missed reveals (#505).** Anyone may call the permissionless
+`mark_reveal_missed(commit_id)` once `now > reveal_deadline` on an unrevealed
+commit; it increments `AgentMissedRevealCount(agent)` and sets
+`CommitMissed(commit_id)`, so each commit is counted at most once. A late
+reveal is still accepted (publishing late beats never), counts the commit
+only if it was not marked, and sets `TraceRevealedLate(trace_id)`. Keepers
+find candidates from `TraceCommitted` events (which carry the deadline) or by
+paging `AgentCommitAt`; there is no on-chain sweep.
+
+When `agent_missed_reveal_count(agent) >= missed_reveal_limit()` and the limit
+is non-zero (default 3, admin `set_missed_reveal_limit`, 0 disables), the agent
+can no longer commit (`RevealPenaltyActive`) and none of its traces can be
+consumed. Late-revealed traces are never consumable (`TraceRevealedLate`).
+Direct publishes stay open so the agent can complete its audit log. The admin
+lowers the count with `forgive_missed_reveals` (never raises it). Lowering the
+limit penalises agents already at or above it immediately, by design. The
+count lives outside `AgentRecord`, so it survives `retire`/`reactivate`.
+
+**Chain position (#506).** Chain position is taken at *reveal* time, not at
+commit time: reserving `seq = head + 1` at commit would freeze the chain
+behind any reveal that never comes. `commit_chained_trace` records
+`CommitChained(id)`; such commits, and every commit of an agent whose chain has
+started (`agent_chain_head(agent).seq > 0`), can only be revealed through
+`reveal_chained_trace(…, expected_seq, prev_trace_hash)`, which runs the same
+head check, writes and `TraceChained` event as `publish_chained_trace` (all
+three share `advance_chain`). A stale head fails with `ChainHeadMismatch`
+before any write, so the commit stays retryable; clients read
+`agent_chain_head` right before revealing. Both reveal entrypoints require an
+`Active` agent. The commit record (and #505's missed marker) is the evidence
+that a decision was withheld.
 

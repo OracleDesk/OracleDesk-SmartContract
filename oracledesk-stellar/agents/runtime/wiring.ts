@@ -10,7 +10,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { Server } from "@stellar/stellar-sdk/rpc";
 import { IpfsTraceStore } from "../core/ipfs-store.js";
 import { SnapshotCache } from "../core/state/state_cache.js";
-import { ChainStateReader } from "../core/state/reader.js";
+import { ChainStateReader, type ChainStateReaderOptions } from "../core/state/reader.js";
 import { existingQuestionHashes, heldMarkets, tradableMarkets } from "../core/state/select.js";
 import { toMarketState } from "../core/state/types.js";
 import { fairValueFor, type MarketFairValueSource, type MarketSignal, type SignalSource } from "../core/strategy.js";
@@ -26,7 +26,7 @@ import { BondBudget } from "../core/bond-budget.js";
 import { DEFAULT_POLICY } from "../core/dispute-policy.js";
 import { EvidenceTraceSource, ManualSource, PriceRuleSource, parsePriceQuestion, type OutcomeSource } from "../core/outcomes/index.js";
 import { ConfigError, assertNever, intEnv, parseAgentMode, type AgentMode } from "./config.js";
-import { FileLease, NoLease, type Lease } from "./lease.js";
+import { FileLease, NoLease, leaseName, type Lease } from "./lease.js";
 import { PostgresLease } from "./lease-pg.js";
 import type { RuntimeOptions } from "./runtime.js";
 import { FileStateStore, MemoryStateStore, type StateStore } from "./state.js";
@@ -37,6 +37,8 @@ import { localTraceSigner, remoteTraceSigner } from "../stellar/signers/trace-si
 import type { WatcherTaskDeps } from "./tasks/watcher.js";
 import { fixtureCandidates, type TraderCandidate, type TraderDeps, type TraderRiskCheck } from "./tasks/trader.js";
 import { inventoryTask, type InventoryCandidate, type InventoryDeps } from "./tasks/inventory.js";
+import { FeeBudget } from "../stellar/fee-budget.js";
+import type { TransactionJournal } from "../stellar/journal.js";
 
 /** Placeholder signal source until a real one is wired in (see docs/wave-issues).
  * Deterministic so dry-runs are reproducible. */
@@ -55,10 +57,18 @@ export const demoSignalSource: SignalSource = {
   },
 };
 
-/** The adapter for a validated config. Only live mode is handed the secret. */
+/** The adapter for a validated config. Only live mode is handed the secret.
+ * `requireSubmitScope` (#479) is set by agentd: its adapters may only send
+ * inside a `Runtime.submit` scope. One-shot CLIs leave it off. */
 export function buildAdapter(
   cfg: AgentConfig,
   sendGuard?: { check?: () => void | Promise<void> },
+  opts?: {
+    requireSubmitScope?: boolean;
+    state?: StateStore;
+    journal?: TransactionJournal;
+    feeBudget?: FeeBudget;
+  },
 ): StellarAdapter {
   const common = {
     networkPassphrase: cfg.networkPassphrase,
@@ -66,6 +76,12 @@ export function buildAdapter(
     agentAddress: cfg.agentAddress,
     deployments: cfg.deployments,
     beforeSend: () => sendGuard?.check?.(),
+    requireSubmitScope: opts?.requireSubmitScope,
+    feePolicy: opts?.feeBudget ? cfg.fee : undefined,
+    state: opts?.state,
+    journal: opts?.journal,
+    feeBudget: opts?.feeBudget,
+    nowUnix: () => Math.floor(Date.now() / 1000),
   };
   switch (cfg.mode) {
     case "live":
@@ -95,8 +111,9 @@ export function buildReporterAdapter(
   cfg: AgentConfig,
   env: NodeJS.ProcessEnv,
   sendGuard?: { check?: () => void | Promise<void> },
+  opts?: { requireSubmitScope?: boolean },
 ): StellarAdapter {
-  if (cfg.mode !== "live") return buildAdapter(cfg, sendGuard);
+  if (cfg.mode !== "live") return buildAdapter(cfg, sendGuard, opts);
   const secret = env.AVAIL_REPORTER_SECRET;
   if (!secret) throw new ConfigError("the availability task needs AVAIL_REPORTER_SECRET=S... in live mode");
   let reporter: string;
@@ -109,16 +126,40 @@ export function buildReporterAdapter(
   if ([agent, maker, trader].includes(reporter)) {
     throw new ConfigError("AVAIL_REPORTER_SECRET must be distinct from the treasury agent keys");
   }
-  return buildAdapter({ ...cfg, mode: "live", agentSecret: secret, agentAddress: reporter }, sendGuard);
+  return buildAdapter({ ...cfg, mode: "live", agentSecret: secret, agentAddress: reporter }, sendGuard, opts);
 }
 
-function stateReader(rpcUrl: string, deployments: Deployments) {
+function stateReader(
+  t: Pick<Tunables, "rpcUrl" | "state">,
+  deployments: Deployments,
+  reads: Pick<ChainStateReaderOptions, "readView" | "marketCount"> = {},
+): ChainStateReader {
   return new ChainStateReader({
     marketContractId: deployments.contracts.market_core,
     portfolioContractId: deployments.contracts.treasury,
-    server: new Server(rpcUrl, { allowHttp: rpcUrl.startsWith("http://") }),
+    server: new Server(t.rpcUrl, { allowHttp: t.rpcUrl.startsWith("http://") }),
+    stateKeysPerCall: t.state.keysPerCall,
+    stateReadConcurrency: t.state.readConcurrency,
+    maxLedgerDrift: t.state.maxLedgerDrift,
+    rpcTimeoutMs: t.state.rpcTimeoutMs,
+    ...reads,
   });
 }
+
+/** The adapter's read-only views for the reader, when the adapter has them. */
+function stateReadsFrom(a: object): Pick<ChainStateReaderOptions, "readView" | "marketCount"> {
+  const x = a as Partial<StellarAdapter>;
+  const simulateRead = x.simulateRead?.bind(x);
+  const marketCount = x.marketCount?.bind(x);
+  return {
+    ...(simulateRead ? { readView: (contractId: string, method: string) => simulateRead(contractId, method, []) } : {}),
+    ...(marketCount ? { marketCount: () => marketCount() } : {}),
+  };
+}
+
+/** One snapshot cache per process: chain candidates, maker and watcher read
+ * the same full-market snapshot instead of each hitting the RPC (#495). */
+const sharedSnapshotCache = new SnapshotCache();
 
 /**
  * Fair-value sources for the trader (#331), in the order they are asked.
@@ -157,10 +198,9 @@ export function chainCandidates(
   nowSecs: () => number = () => Math.floor(Date.now() / 1000),
   onEstimateError?: (source: string, error: unknown) => void,
 ): () => Promise<TraderCandidate[]> {
-  const reader = stateReader(t.rpcUrl, deployments);
-  const cache = new SnapshotCache();
+  const reader = stateReader(t, deployments, stateReadsFrom(adapter));
   return async () => {
-    const snapshot = await cache.get(() => reader.readSnapshot([]));
+    const snapshot = await sharedSnapshotCache.get(() => reader.readSnapshot());
     const risk = await adapter.riskCaps?.();
     const canSize = risk !== undefined && adapter.marketExposure !== undefined && adapter.treasuryPosition !== undefined;
     const dailyHeadroom = risk?.dailyHeadroom ?? (risk ? risk.maxDaily - risk.dailyUsed : 0n);
@@ -203,7 +243,7 @@ export function chainCandidates(
         creator: m.creator,
         questionHash: m.questionHash,
         ledger: snapshot.ledgers.max,
-        ledgerCloseTime: Number(snapshot.ledgerCloseTime),
+        ledgerCloseTime: snapshot.ledgerCloseTime === undefined ? undefined : Number(snapshot.ledgerCloseTime),
         holdings,
         caps,
         setsMinted: m.setsMinted,
@@ -229,11 +269,11 @@ export function heldCandidates(
   sources: readonly MarketFairValueSource[] = [],
   nowSecs: () => number = () => Math.floor(Date.now() / 1000),
 ): () => Promise<TraderCandidate[]> {
-  const reader = stateReader(t.rpcUrl, deployments);
+  const reader = stateReader(t, deployments, stateReadsFrom(adapter));
   return async () => {
     if (!adapter.treasuryPosition) return [];
     const ids = adapter.openMarkets ? await adapter.openMarkets() : undefined;
-    const snapshot = await reader.readSnapshot(ids ?? []);
+    const snapshot = await reader.readSnapshot(ids ? { ids } : undefined);
     const markets = ids
       ? ids.map((id) => snapshot.markets.get(id)).filter((m): m is NonNullable<typeof m> => m !== undefined)
       : heldMarkets(snapshot);
@@ -254,7 +294,7 @@ export function heldCandidates(
         creator: m.creator,
         questionHash: m.questionHash,
         ledger: snapshot.ledgers.max,
-        ledgerCloseTime: Number(snapshot.ledgerCloseTime),
+        ledgerCloseTime: snapshot.ledgerCloseTime === undefined ? undefined : Number(snapshot.ledgerCloseTime),
         holdings,
         setsMinted: m.setsMinted,
       };
@@ -327,25 +367,39 @@ export function traderRiskCheck(
  * a dedicated key (TRACE_SIGNING_SECRET) or a remote signer, never the
  * transaction key. Absent `traceChain` (older test tunables) means legacy.
  */
-export function traceChainFor(t: Pick<Tunables, "traceChain"> | Partial<Pick<Tunables, "traceChain">>): TraceChainConfig {
+export function traceChainFor(t: Pick<Tunables, "traceChain" | "tracePublish" | "env"> | Partial<Pick<Tunables, "traceChain" | "tracePublish" | "env">>): TraceChainConfig {
   const c = t.traceChain;
-  if (!c) return { mode: "legacy" };
+  const version = Number(t.env?.MANIFEST_VERSION);
+  const hash = t.env?.MANIFEST_HASH?.toLowerCase();
+  const manifest = Number.isSafeInteger(version) && version >= 1 && hash && /^[0-9a-f]{64}$/.test(hash)
+    ? { version, hash }
+    : undefined;
+  // #482: per-trace isolation knobs ride along on the chain config so every
+  // publishing task shares them.
+  const publish = t.tracePublish
+    ? {
+        maxAttempts: t.tracePublish.maxAttempts,
+        backoffBaseMs: t.tracePublish.backoffBaseMs,
+        backoffMaxMs: t.tracePublish.backoffMaxMs,
+      }
+    : undefined;
+  if (!c) return { mode: "legacy", ...(manifest ? { manifest } : {}), ...(publish ? { publish } : {}) };
   const signer = c.signingSecret
     ? localTraceSigner(c.signingSecret)
     : c.signerUrl && c.signerPubkey
       ? remoteTraceSigner({ url: c.signerUrl, publicKey: c.signerPubkey })
       : undefined;
-  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch };
+  return { mode: c.mode, ...(signer ? { signer } : {}), batch: c.batch, ...(manifest ? { manifest } : {}), ...(publish ? { publish } : {}) };
 }
 
 export function makerDeps(t: Tunables, adapter: StellarAdapter, deployments: Deployments, store?: TraceStore): MakerDeps {
-  const reader = stateReader(t.rpcUrl, deployments);
+  const reader = stateReader(t, deployments, stateReadsFrom(adapter));
   return {
     adapter,
     traceStore: sharedTraceStore(t, store),
     traceChain: traceChainFor(t),
     signals: demoSignalSource,
-    knownQuestionHashes: async () => existingQuestionHashes(await reader.readSnapshot([])),
+    knownQuestionHashes: async () => existingQuestionHashes(await sharedSnapshotCache.get(() => reader.readSnapshot())),
     confidenceThresholdBps: t.maker.confidenceThresholdBps,
     defaultSeedStroops: t.maker.defaultSeedStroops,
     closeInSecs: t.maker.closeInSecs,
@@ -439,14 +493,16 @@ export function inventoryDeps(t: Tunables, adapter: StellarAdapter, deployments:
     traceStore: new LocalTraceStore(t.traceStoreDir),
     traceChain: traceChainFor(t),
     treasury: deployments.contracts.treasury,
+    contracts: { marketCore: deployments.contracts.market_core, treasury: deployments.contracts.treasury },
     candidates: async () => {
       const count = await adapter.marketCount();
+      const ledgerSequence = await adapter.latestLedgerSequence();
       const out: InventoryCandidate[] = [];
       for (let id = 0n; id < count; id++) {
         const m = await adapter.getMarket(id);
         if (!m || m.status !== "Open" || m.creator !== deployments.contracts.treasury) continue;
         const [position, value] = await Promise.all([adapter.treasuryPosition(id), adapter.marketValuation(id)]);
-        out.push({ marketId: id, closeTime: m.closeTime, pool: { reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps }, position, lpOwned: true, costBasis: value.cost_basis });
+        out.push({ marketId: id, closeTime: m.closeTime, ledgerSequence, pool: { reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps }, position, lpOwned: true, costBasis: value.cost_basis });
       }
       return out;
     },
@@ -473,24 +529,35 @@ export async function createStateStore(mode: AgentMode, env: NodeJS.ProcessEnv, 
   return new FileStateStore(statePath(env), { scope, debounceMs: intEnv(env, "STATE_FLUSH_DEBOUNCE_MS", 250) }).load();
 }
 
-/** `AGENT_LEASE=none` disables the lease (only when exclusivity is guaranteed elsewhere). */
-export function createLease(env: NodeJS.ProcessEnv): Lease {
+/**
+ * `AGENT_LEASE=none` disables the lease (only when exclusivity is guaranteed
+ * elsewhere). With `agentAddress` (#487) the lease is keyed by the treasury
+ * agent: `treasury-agent:<address>` for Postgres, `agent-<address>.lock` for
+ * the file lease, so two agentd processes sharing a source account but acting
+ * as different agents still exclude each other per address.
+ */
+export function createLease(env: NodeJS.ProcessEnv, agentAddress?: string): Lease {
   if (env.AGENT_LEASE === "none") return new NoLease();
+  const name = agentAddress ? leaseName(agentAddress) : undefined;
   if (env.AGENT_LEASE === "pg") {
     if (!env.AGENT_LEASE_PG_URL) throw new Error("AGENT_LEASE_PG_URL is required when AGENT_LEASE=pg");
     return new PostgresLease({
       connectionString: env.AGENT_LEASE_PG_URL,
       ttlMs: intEnv(env, "LEASE_TTL_MS", 60_000, 1),
       heartbeatMs: intEnv(env, "LEASE_HEARTBEAT_MS", 10_000, 1),
+      ...(name ? { name } : {}),
     });
   }
   if (env.AGENT_LEASE !== undefined && env.AGENT_LEASE !== "file") {
     throw new Error(`AGENT_LEASE must be one of none, file, pg; got ${env.AGENT_LEASE}`);
   }
-  return new FileLease(env.AGENT_LEASE_PATH || join(dirname(statePath(env)), "agent.lock"), {
-    ttlMs: intEnv(env, "LEASE_TTL_MS", 60_000, 1),
-    heartbeatMs: intEnv(env, "LEASE_HEARTBEAT_MS", 10_000, 1),
-  });
+  return new FileLease(
+    env.AGENT_LEASE_PATH || join(dirname(statePath(env)), agentAddress ? `agent-${agentAddress}.lock` : "agent.lock"),
+    {
+      ttlMs: intEnv(env, "LEASE_TTL_MS", 60_000, 1),
+      heartbeatMs: intEnv(env, "LEASE_HEARTBEAT_MS", 10_000, 1),
+    },
+  );
 }
 
 export function runtimeOptions(env: NodeJS.ProcessEnv): Omit<RuntimeOptions, "tasks" | "state" | "lease"> {
@@ -548,7 +615,7 @@ export function watcherDeps(cfg: AgentConfig, adapter: StellarAdapter, store?: T
     }),
     new ManualSource(cfg.watcher.verdictsFile),
   ];
-  const reader = stateReader(cfg.rpcUrl, cfg.deployments);
+  const reader = stateReader(cfg, cfg.deployments, stateReadsFrom(adapter));
   return {
     cfg,
     adapter,
@@ -567,7 +634,7 @@ export function watcherDeps(cfg: AgentConfig, adapter: StellarAdapter, store?: T
       return m ? { metaUri: m.metaUri, closeTime: BigInt(m.closeTime) } : undefined;
     },
     candidates: async () => {
-      const snapshot = await reader.readSnapshot([]);
+      const snapshot = await sharedSnapshotCache.get(() => reader.readSnapshot());
       return [...snapshot.portfolio.positions]
         .filter(([id, p]) => p.yes + p.no > 0n && snapshot.markets.get(id)?.status === "open")
         .map(([id]) => id);

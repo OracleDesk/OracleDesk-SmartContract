@@ -11,6 +11,25 @@ that return `void` or `Result<(), E>` can be scheduled; the encoder rejects
 others (for example treasury `collect_market_fees`) before any transaction is
 built.
 
+## Content-addressed timelock operations (#348)
+
+The contract also exposes the deployment-bound API:
+`hash_operation`, `hash_batch`, `schedule_op`, `schedule_batch`,
+`operation_state`, `execute_op`, `cancel_op`, and permissionless
+`expire_op`. Operation ids are 32-byte hashes over the network id,
+timelock address, ordered call XDR, predecessor and salt. Batch execution is
+atomic. `execute_op` returns the target results as `Val` and emits each
+result in `CallExecuted`, so non-unit methods such as treasury
+`collect_market_fees` can be executed by the contract.
+
+The CLI commands documented below still target the legacy u64
+`schedule/execute` interface and deliberately restrict those legacy calls to
+unit returns. Use the content-addressed contract methods for non-unit returns;
+do not assume the legacy CLI can submit a `schedule_op` record. The
+`scripts/wire-timelock.sh` handover script uses the content-addressed batch
+interface and accepts `EXECUTOR_KEY` when the executor differs from the
+deployer identity.
+
 ## Setup
 
 Build the bindings first (the CLI imports their embedded specs):

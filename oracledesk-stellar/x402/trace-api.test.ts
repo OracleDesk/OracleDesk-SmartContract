@@ -148,6 +148,73 @@ test("both networks advertised; each payment verifies/settles once with its own 
     await f.close();
   }
 });
+test("stellar:local advertises the SAC asset and settles through its facilitator", async () => {
+  const prev = process.env.X402_LOCAL_NETWORK;
+  process.env.X402_LOCAL_NETWORK = "1";
+  try {
+    const fake = await fakeFacilitator(["stellar:local"]);
+    const ledger = new MemoryPaymentLedger();
+    const app = createTraceApi({
+      repository: new MapTraceRepository(
+        new Map([["1", { traceId: "1", traceHash: hash, ipfsCid: "bafyfixture" }]]),
+      ),
+      ipfsGateway: "https://fixture.invalid/ipfs",
+      price: "1",
+      priceAsset: StrKey.encodeContract(Buffer.alloc(32, 7)),
+      ledger,
+      networks: [
+        {
+          network: "stellar:local",
+          payTo: destination,
+          facilitatorUrl: fake.url,
+          facilitatorApiKey: "local-key",
+        },
+      ],
+      fetchImpl: async () => new Response(bytes),
+      logger: quietLogger,
+    });
+    await app.locals.ready;
+    try {
+      const unpaid = await request(app).get("/traces/1");
+      assert.equal(unpaid.status, 402);
+      const accepts = requirements(unpaid);
+      assert.equal(accepts.length, 1);
+      assert.equal(accepts[0]!.network, "stellar:local");
+      assert.equal(accepts[0]!.amount, "10000000"); // $1.00 in 7-decimal stroops
+      assert.match(accepts[0]!.asset ?? "", /^C[A-Z2-7]{55}$/);
+
+      const key = Keypair.random();
+      const localTx = new TransactionBuilder(
+        new Account(key.publicKey(), "0"),
+        { fee: "100", networkPassphrase: Networks.STANDALONE },
+      )
+        .addOperation(Operation.manageData({ name: "fixture", value: "1" }))
+        .setTimeout(60)
+        .build()
+        .toXDR();
+      const header = Buffer.from(
+        JSON.stringify({
+          x402Version: 2,
+          accepted: accepts[0],
+          payload: { transaction: localTx },
+        }),
+      ).toString("base64");
+      const paid = await request(app)
+        .get("/traces/1")
+        .set("PAYMENT-SIGNATURE", header);
+      assert.equal(paid.status, 200, JSON.stringify(paid.body));
+      assert.equal(paid.body.traceHash, hash);
+      assert.deepEqual(paid.body.content, { reason: "fixture" });
+      assert.equal(fake.calls.filter((c) => c.kind === "verify").length, 1);
+      assert.equal(fake.calls.filter((c) => c.kind === "settle").length, 1);
+    } finally {
+      await fake.close();
+    }
+  } finally {
+    if (prev === undefined) delete process.env.X402_LOCAL_NETWORK;
+    else process.env.X402_LOCAL_NETWORK = prev;
+  }
+});
 for (const failure of ["missing", "gateway", "hash", "json", "timeout"])
   test(`${failure}: no verify or settlement`, async () => {
     const invalid = Buffer.from("not json");
@@ -1416,4 +1483,32 @@ test("trace settings come from the environment and bad limits stop startup", asy
   const f = await fixture();
   await f.close();
   assert.throws(() => createTraceApi({ ...f.options, ...from({ X402_TRACE_MAX_BYTES: "256k" }) }));
+});
+
+test("paid v3 trace responses fail closed when the registry manifest differs", async () => {
+  const manifestHash = "a".repeat(64);
+  const bytesV3 = Buffer.from(JSON.stringify({
+    schemaVersion: 3,
+    agent: "GAGENT",
+    marketId: "7",
+    action: "buy",
+    timestamp: 1,
+    inputs: {},
+    manifest: { version: 2, hash: manifestHash },
+  }));
+  const traceHash = createHash("sha256").update(bytesV3).digest("hex");
+  const f = await fixture({
+    repository: new MapTraceRepository(new Map([
+      ["1", { traceId: "1", traceHash, ipfsCid: "bafy-v3", manifest: { version: 1, hash: "b".repeat(64) } }],
+    ])),
+    fetchImpl: async () => new Response(bytesV3),
+  });
+  try {
+    const [accepted] = requirements(await request(f.app).get("/traces/1"));
+    const response = await request(f.app).get("/traces/1").set("PAYMENT-SIGNATURE", signature(accepted));
+    assert.equal(response.status, 502);
+    assert.equal(response.body.error, "trace_manifest_mismatch");
+  } finally {
+    await f.close();
+  }
 });

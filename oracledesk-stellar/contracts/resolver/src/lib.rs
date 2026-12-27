@@ -7,8 +7,8 @@ pub mod ttl;
 extern crate std;
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
-    Bytes, BytesN, Env, Map, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, vec, xdr::ToXdr,
+    Address, Bytes, BytesN, Env, IntoVal, Map, Symbol, Val, Vec,
 };
 
 // market-core is imported from its compiled wasm rather than as a normal
@@ -31,8 +31,16 @@ use market_core::Client as MarketCoreClient;
 
 /// Base discriminant for resolver error codes (ADR 0006: 1001..=1999).
 pub const RESOLVER_ERROR_BASE: u32 = 1000;
+/// Base discriminant for resolver-mapped callee errors (ADR 0006: 1101..=1199).
+pub const RESOLVER_MAPPED_BASE: u32 = 1100;
 
 /// Map a market-core error to the resolver's cross-contract error range.
+///
+/// Exhaustive on purpose (#490): a new market-core variant fails to compile
+/// here until it is classified. The resolver only calls `resolve`,
+/// `void_market`, `get_market` and `get_config`, so their reachable
+/// conditions get named variants and everything else collapses to
+/// [`Error::MarketCoreCallFailed`] with the reason recorded below.
 fn map_market_core_error(e: market_core::Error) -> Error {
     use market_core::Error as M;
     match e {
@@ -47,7 +55,41 @@ fn map_market_core_error(e: market_core::Error) -> Error {
         M::InvalidAmount => Error::MarketCoreInvalidAmount,
         M::Overflow => Error::MarketCoreOverflow,
         M::SlippageExceeded => Error::MarketCoreSlippageExceeded,
-        _ => Error::MarketCoreCallFailed,
+        // Reachable from the resolver's own call sites (#490): `resolve`
+        // before `close_time`, and `resolve`/`void_market`/`get_config` on a
+        // core that has no resolver wired.
+        M::NotClosedYet => Error::MarketCoreNotClosedYet,
+        M::NotInitialized => Error::MarketCoreNotInitialized,
+        // Raised only by market-core entrypoints the resolver never calls
+        // (trading, settlement, creation, and the admin/wiring handshakes
+        // beyond `market_resolver_of`).
+        M::Paused
+        | M::InvalidFee
+        | M::InvalidProbability
+        | M::InvalidCloseTime
+        | M::MarketTooLarge
+        | M::DeadlineExpired
+        | M::LimitPriceExceeded
+        | M::PriceImpactTooHigh
+        | M::PriceBandExceeded
+        | M::NoPendingWiring
+        | M::InvalidWiring
+        | M::NoPendingAdmin
+        | M::PendingAdminExpired
+        | M::ObservationTooOld
+        | M::RedemptionWindowOpen
+        | M::RedemptionClosed
+        | M::NotSupported
+        | M::BatchTooLarge
+        | M::CollateralShortfall
+        | M::InvalidCollateralParams
+        | M::ResolverMismatch
+        | M::NoPendingMarketResolver
+        | M::MarketResolverNotReady
+        | M::MarketResolverExpired
+        | M::OldResolverConsentRequired
+        | M::CollateralNotAllowed
+        | M::MarketClosedOut => Error::MarketCoreCallFailed,
     }
 }
 
@@ -581,6 +623,40 @@ pub fn spec_v2_hash(env: &Env, spec: &ResolutionSpecV2) -> BytesN<32> {
     env.crypto().sha256(&preimage).into()
 }
 
+/// Domain tag of the issue #22 commitment, whose preimage is
+/// `sha256(EARLY_CLOSE_SPEC_DOMAIN || XDR(SignerConfig) || XDR(EarlyCloseSignerSpec))`.
+///
+/// A *third*, disjoint hash space, for the same reason ADR 0004's V2 space is
+/// disjoint from the legacy one: every legacy preimage is the XDR of an `ScVal`
+/// and therefore starts `00 00 00 10` (`ScValType::Vec`), while this tag starts
+/// with ASCII `o`; and it differs from `SPEC_DOMAIN` inside the first 13 bytes,
+/// so no preimage can be valid under both tags. `register_signer_spec` and
+/// `legacy_spec_hash` are untouched, so every existing spec hash — and every
+/// existing golden vector — holds by construction.
+pub const EARLY_CLOSE_SPEC_DOMAIN: &str = "oracledesk:early-close-spec";
+
+/// How far back an early close may claim the event happened. The same seven days
+/// market-core allows `halt_trading` to backdate (`market_core::MAX_BACKDATE_SECS`,
+/// equal to `SIGNER_GRACE_SECS`), so a proposal that passes the checks here is
+/// never rejected by market-core for staleness.
+pub const MAX_BACKDATE_SECS: u64 = SIGNER_GRACE_SECS;
+
+/// Commitment hash of a signer market that also grants early-close powers
+/// (issue #22). `signers` is the *frozen* `oracledesk_types::SignerConfig` the
+/// market already commits to for outcome resolution; `early_close` is the
+/// resolver-local companion struct. Hashing them together is what makes the
+/// grant impossible to spring on traders after the fact.
+pub fn signer_with_early_close_hash(
+    env: &Env,
+    signers: &SignerConfig,
+    early_close: &EarlyCloseSignerSpec,
+) -> BytesN<32> {
+    let mut preimage = Bytes::from_slice(env, EARLY_CLOSE_SPEC_DOMAIN.as_bytes());
+    preimage.append(&signers.clone().to_xdr(env));
+    preimage.append(&early_close.clone().to_xdr(env));
+    env.crypto().sha256(&preimage).into()
+}
+
 /// Domain tag prepended to a [`ScaledPriceConfig`] before hashing (issue #26).
 /// Same disjointness argument as [`SPEC_DOMAIN`]: every legacy preimage is an
 /// `ScVal` XDR starting `00 00 00 10`, every V2 preimage starts with
@@ -692,100 +768,183 @@ pub struct BountyEscrow {
     pub paid: bool,
 }
 
+/// What happens to trades that land between the moment the underlying event
+/// occurred and the moment the halt reaches the chain (issue #22). Part of the
+/// market's commitment, so traders know it before they trade.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LateTradePolicy {
+    /// The chosen default. Late trades stand — they cannot be reverted without
+    /// clawing back settled transfers, which #22 lists as a non-goal — and
+    /// market-core's `TradingHalted` publishes `[effective_at, halted_at)` plus
+    /// the market's `last_trade_at` so the backend can flag and reprice them.
+    AcceptAndDisclose,
+    /// Reserved for a follow-up: the resolver voids instead of resolving when
+    /// `last_trade_at > event_time + grace`. Registering a market under it is
+    /// accepted (the commitment is honest), but nothing acts on it yet, so a
+    /// creator who wants enforcement today must use `AcceptAndDisclose`.
+    VoidIfLate,
+}
+
+/// The early-close half of an issue #22 commitment.
+///
+/// **Local to this crate on purpose.** The obvious home is a new
+/// `ResolutionSpec::SignersWithEarlyClose` variant in `oracledesk-types`, but
+/// that crate is the XDR-consensus surface shared by every consumer and is
+/// frozen against us here (it is also the crate that fails `cargo +stable check`
+/// with 21 pre-existing errors at this tip). So the config lives next to its
+/// only consumer, with its own domain tag, exactly the pattern PR #171 proved:
+/// legacy `Price`/`Signers` preimages stay byte-identical, and the canonical
+/// append into `ResolutionSpec`/`SignerConfig` is named as a maintainer
+/// follow-up in the PR.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EarlyCloseSignerSpec {
+    /// Votes from the market's existing signer group needed to *propose* a halt.
+    /// Must be `>= SignerConfig.threshold` (anti-grief: freezing a market cannot
+    /// be easier than resolving one) and `<= signers.len()`.
+    pub early_close_threshold: u32,
+    /// How long `EarlyCloseProposed` stays cancellable by the guardian before
+    /// `finalize_early_close` becomes permissionless. Separate from
+    /// `SignerConfig.dispute_window` because a halt is only a freeze — it never
+    /// decides the outcome — so a shorter window is acceptable.
+    pub early_close_window: u64,
+    pub late_trade_policy: LateTradePolicy,
+}
+
+/// A pending early close, written when `early_close_threshold` votes agree.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EarlyCloseProposal {
+    /// The instant the signers claim the underlying event happened; becomes
+    /// market-core's `effective_at` verbatim.
+    pub event_time: u64,
+    pub proposed_at: u64,
+}
+/// #514: aggregate bounty pool for a market. `status` tracks whether the pool
+/// is still open to refunds, already paid to a finalizer, or refundable.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BountyStatus {
+    Open,
+    Paid,
+    Refundable,
+}
+
+/// #514: multi-funder bounty pool state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BountyPool {
+    pub total: i128,
+    pub funders: u32,
+    pub status: BountyStatus,
+}
+
+pub const MIN_BOUNTY_CONTRIBUTION: i128 = 10_000_000; // 1 USDC (7 decimals)
+pub const MAX_BOUNTY_FUNDERS: u32 = 64;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    NotInitialized = 1,
-    Unauthorized = 2,
-    InvalidConfig = 3,
-    MarketAlreadyConfigured = 4,
-    MarketNotConfigured = 5,
-    WrongMode = 6,
-    MarketNotClosed = 7,
-    PriceUnavailable = 8,
-    StalePrice = 9,
-    InvalidPrice = 10,
-    NotSigner = 11,
-    AlreadyAttested = 12,
-    ThresholdNotReached = 13,
-    DisputeActive = 14,
-    DisputeWindowOpen = 15,
-    NoProposal = 16,
-    AlreadyFinalized = 17,
-    SpecHashMismatch = 18,
-    DeadlineNotReached = 19,
-    ResolutionAvailable = 20,
-    DomainMismatch = 21,
-    StaleRound = 22,
-    TooManySignatures = 23,
-    DisputeWindowClosed = 24,
-    NoDispute = 25,
-    CommitteeNotFound = 26,
-    RotationPending = 27,
-    RotationNotReady = 28,
-    RotationBoundExceeded = 29,
-    DuplicateMember = 30,
-    CommitteeTooLarge = 31,
-    EvidenceDisabled = 32,
-    EvidenceRequired = 33,
-    EvidenceNotFound = 34,
-    EvidenceAuthorMismatch = 35,
-    EvidenceMarketMismatch = 36,
-    EvidenceTooEarly = 37,
-    EvidenceAlreadyUsed = 38,
-    GuardianNotAllowed = 39,
-    TooManyCancels = 40,
-    SnapshotExists = 41,
+    NotInitialized = 1001,
+    Unauthorized = 1002,
+    InvalidConfig = 1003,
+    MarketAlreadyConfigured = 1004,
+    MarketNotConfigured = 1005,
+    WrongMode = 1006,
+    MarketNotClosed = 1007,
+    PriceUnavailable = 1008,
+    StalePrice = 1009,
+    InvalidPrice = 1010,
+    NotSigner = 1011,
+    AlreadyAttested = 1012,
+    ThresholdNotReached = 1013,
+    DisputeActive = 1014,
+    DisputeWindowOpen = 1015,
+    NoProposal = 1016,
+    AlreadyFinalized = 1017,
+    SpecHashMismatch = 1018,
+    DeadlineNotReached = 1019,
+    ResolutionAvailable = 1020,
+    DomainMismatch = 1021,
+    StaleRound = 1022,
+    TooManySignatures = 1023,
+    DisputeWindowClosed = 1024,
+    NoDispute = 1025,
+    CommitteeNotFound = 1026,
+    RotationPending = 1027,
+    RotationNotReady = 1028,
+    RotationBoundExceeded = 1029,
+    DuplicateMember = 1030,
+    CommitteeTooLarge = 1031,
+    EvidenceDisabled = 1032,
+    EvidenceRequired = 1033,
+    EvidenceNotFound = 1034,
+    EvidenceAuthorMismatch = 1035,
+    EvidenceMarketMismatch = 1036,
+    EvidenceTooEarly = 1037,
+    EvidenceAlreadyUsed = 1038,
+    GuardianNotAllowed = 1039,
+    TooManyCancels = 1040,
+    SnapshotExists = 1041,
     /// `accept_admin`/`cancel_admin_transfer` called with nothing proposed.
-    NoPendingAdmin = 42,
+    NoPendingAdmin = 1042,
     /// A proposed admin handover was not accepted within its `expires_at`.
-    PendingAdminExpired = 43,
+    PendingAdminExpired = 1043,
     /// #149: a bounty operation ran before `set_bounty_token`.
-    BountyTokenNotSet = 44,
+    BountyTokenNotSet = 1044,
     /// #149: bounty amounts must be positive.
-    InvalidBounty = 45,
+    InvalidBounty = 1045,
     /// #149: bounties are funded only before the market's `close_time`.
-    BountyFundingClosed = 46,
+    BountyFundingClosed = 1046,
     /// #149: a market's escrow has one funder; any other address can neither
     /// top it up nor reclaim it.
-    BountyFunderMismatch = 47,
+    BountyFunderMismatch = 1047,
     /// #149: no bounty was funded for this market.
-    NoBounty = 48,
+    NoBounty = 1048,
     /// #149: a bounty can be reclaimed only once the market is final.
-    BountyNotFinal = 49,
+    BountyNotFinal = 1049,
+    /// #514: a new funder's first contribution is below the minimum.
+    BountyBelowMinimum = 1057,
+    /// #514: the per-market funder cap has been reached.
+    BountyFundersFull = 1058,
     /// #344: a guardian act is already scheduled for this market.
-    GuardianActPending = 50,
+    GuardianActPending = 1050,
     /// #344: no guardian act is scheduled for this market.
-    NoPendingGuardianAct = 51,
+    NoPendingGuardianAct = 1051,
     /// #344: the scheduled act's `eta` has not been reached.
-    GuardianActNotReady = 52,
+    GuardianActNotReady = 1052,
     /// #344: `accept_guardian`/`cancel_guardian_transfer` with nothing proposed.
-    NoPendingGuardian = 53,
+    NoPendingGuardian = 1053,
     /// #344: the guardian proposal expired.
-    PendingGuardianExpired = 54,
+    PendingGuardianExpired = 1054,
     /// #344: the caller is not a member of the veto committee.
-    NotVetoMember = 55,
+    NotVetoMember = 1055,
     /// #344: this member already vetoed the scheduled act.
-    AlreadyVetoed = 56,
-    /// Fewer feeds produced a usable price than `min_responses` requires.
-    QuorumNotReached = 57,
-    /// Accepted feeds disagree beyond `max_deviation_bps`.
-    FeedsDisagree = 58,
-    // ── Cross-contract error range (ADR 0006, 1001..=1999) ──────────────────
-    MarketCoreMarketNotFound      = 1044,
-    MarketCoreNotFinal            = 1045,
-    MarketCoreMarketNotOpen       = 1046,
-    MarketCoreMarketClosed        = 1047,
-    MarketCoreInsufficientLiquidity = 1048,
-    MarketCoreInsufficientShares  = 1049,
-    MarketCoreAlreadyClaimed      = 1050,
-    MarketCoreNothingToRedeem     = 1051,
-    MarketCoreInvalidAmount       = 1052,
-    MarketCoreOverflow            = 1053,
-    MarketCoreSlippageExceeded    = 1054,
-    MarketCoreCallFailed          = 1055,
-    RegistryCallFailed            = 1056,
+    AlreadyVetoed = 1056,
+    // ── Cross-contract error range (ADR 0006, 1101..=1199) ──────────────────
+    MarketCoreMarketNotFound    = 1101,
+    MarketCoreNotFinal          = 1102,
+    MarketCoreMarketNotOpen     = 1103,
+    MarketCoreMarketClosed      = 1104,
+    MarketCoreInsufficientLiquidity = 1105,
+    MarketCoreInsufficientShares = 1106,
+    MarketCoreAlreadyClaimed    = 1107,
+    MarketCoreNothingToRedeem   = 1108,
+    MarketCoreInvalidAmount     = 1109,
+    MarketCoreOverflow          = 1110,
+    MarketCoreSlippageExceeded  = 1111,
+    MarketCoreCallFailed        = 1112,
+    RegistryCallFailed          = 1113,
+    // ── #490: market-core conditions the resolver's own calls can hit ─────
+    // (appended after the ADR 0006 cross-contract block; the #490 draft used
+    // 1057/1058, which #514's bounty errors already hold)
+    /// market-core `NotClosedYet`: `resolve` before the market's `close_time`.
+    MarketCoreNotClosedYet      = 1114,
+    /// market-core `NotInitialized`: `resolve`/`void_market`/`get_config`
+    /// on a core with no resolver wired.
+    MarketCoreNotInitialized    = 1115,
 }
 
 #[contracttype]
@@ -834,6 +993,37 @@ pub enum DataKey {
     CountV2(u64, AttestedOutcome),
     ProposalV2(u64),
     Snapshot(u64),
+    // ----- #22 event-driven early close -------------------------------------
+    // Append-only, like every other `DataKey` here: the discriminants are
+    // positional in XDR, so nothing above may move or renumber. All six are
+    // absent for markets that never committed to early close, which is what
+    // keeps the legacy paths byte-identical.
+    /// The market's [`EarlyCloseSignerSpec`], written only by
+    /// `register_signer_early_close_spec` next to a normal `Signers` rule.
+    /// Absent = the market has no early-close powers (`WrongMode`).
+    EarlyCloseSpec(u64),
+    /// The `event_time` currently under vote, written with the first vote so
+    /// later votes can be required to match it exactly. Cleared with the
+    /// proposal.
+    EarlyCloseEvent(u64),
+    /// One entry per proposing signer, valued with the `event_time` they voted
+    /// for: deduplication and agreement in a single read.
+    EarlyCloseVote(u64, Address),
+    /// Votes cast for the current early-close round.
+    EarlyCloseCount(u64),
+    /// [`EarlyCloseProposal`] once `early_close_threshold` votes agree.
+    EarlyCloseProposal(u64),
+    /// The `event_time` that was actually applied to market-core. This is the
+    /// resolver's own record of the halt, which is what `attest` gates on:
+    /// reading the effective close back from market-core would need a new
+    /// market-core view, and the vendored `market_core.wasm` pinned here predates
+    /// one (it also predates `halt_trading` itself — see `finalize_early_close`).
+    EarlyCloseApplied(u64),
+    /// Appended last: union discriminants are positional, so earlier keys
+    /// keep their encoding and live markets' stored data still decodes.
+    /// A new key (not `Price` under a wrapper enum) because values already
+    /// stored under `DataKey::Price` are bare `PriceConfig` XDR and must not
+    /// be reinterpreted (issue #26).
     PriceScaled(u64),
     PriceTwap(u64),
     EpochStart(u64, u32),
@@ -880,6 +1070,10 @@ pub enum DataKey {
     /// Appended at the tail: `DataKey` is an XDR union with positional
     /// discriminants, so no existing key shifts.
     Quorum(u64),
+    /// #514: multi-funder bounty pool state.
+    BountyV2(u64),
+    /// #514: one funder's contribution to a bounty pool.
+    BountyShare(u64, Address),
 }
 
 /// #297: A committee member set snapshotted at a specific epoch. Loaded from
@@ -1360,6 +1554,63 @@ pub struct QuorumResolution {
     pub accepted: u32,
     pub rejected: u32,
     pub outcome: Outcome,
+// ----- #22 event-driven early close: appended after every event above -------
+
+/// Emitted once per market by `register_signer_early_close_spec`, recording on
+/// the event log which early-close authority the commitment actually granted —
+/// the disclosure half of the issue's "cannot spring it on traders" rule.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCloseSpecRegistered {
+    #[topic]
+    pub market_id: u64,
+    pub early_close_threshold: u32,
+    pub early_close_window: u64,
+    pub late_trade_policy: LateTradePolicy,
+}
+
+/// `early_close_threshold` signers agreed on `event_time`; the halt can now be
+/// cancelled by the guardian until `proposed_at + early_close_window`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCloseProposed {
+    #[topic]
+    pub market_id: u64,
+    pub event_time: u64,
+    pub proposed_at: u64,
+    pub votes: u32,
+}
+
+/// The guardian blocked a proposal inside its window. Votes are cleared with it,
+/// so a fresh quorum is needed to try again (unlike `cancel_proposal`, which
+/// leaves the outcome counters in place).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCloseCancelled {
+    #[topic]
+    pub market_id: u64,
+    pub event_time: u64,
+    pub cancelled_at: u64,
+}
+
+/// The halt reached market-core. `effective_at` is what `assert_tradable` and
+/// `resolve` now use; the disclosure of trades in `[effective_at, halted_at)`
+/// is market-core's `TradingHalted`, which is published in the same call.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCloseFinalized {
+    #[topic]
+    pub market_id: u64,
+    pub effective_at: u64,
+    pub halted_at: u64,
+    pub late_trade_policy: LateTradePolicy,
+/// #514: a bounty pool became refundable (no push transfer performed).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BountyRefundable {
+    #[topic]
+    pub market_id: u64,
+    pub total: i128,
 }
 
 /// SEP-40 Oracle Consumer interface, as implemented by Reflector feeds.
@@ -3610,6 +3861,281 @@ impl Resolver {
         Ok(proposal.outcome)
     }
 
+    // ----- #22: event-driven early close ------------------------------------
+
+    /// Reveals the *two-part* commitment of a signer market that also grants
+    /// early-close powers (issue #22).
+    ///
+    /// `resolution_hash` must be `signer_with_early_close_hash(signers,
+    /// early_close)`, so the creator fixed the halt authority before anybody
+    /// traded and no later call can add it. The outcome-resolution half is
+    /// stored through the ordinary `Signers` path, which means `attest`,
+    /// `finalize_signers`, `dispute`, `expire_market` and the committee modes
+    /// behave exactly as they do today; only `propose_early_close` and friends
+    /// read the extra entry.
+    ///
+    /// A market committed to the plain `Signers` hash cannot register here (and
+    /// vice versa): each entrypoint checks its own commitment, so the two
+    /// authorities are not interchangeable after the fact.
+    pub fn register_signer_early_close_spec(
+        env: Env,
+        market_id: u64,
+        spec: SignerConfig,
+        early_close: EarlyCloseSignerSpec,
+    ) -> Result<(), Error> {
+        Self::assert_unconfigured(&env, market_id)?;
+        Self::validate_rule(&env, &ResolutionSpec::Signers(spec.clone()))?;
+        Self::validate_early_close_spec(&spec, &early_close)?;
+        let commitment = signer_with_early_close_hash(&env, &spec, &early_close);
+        // The same check `assert_matches_commitment` performs, but reached
+        // through `Self::core_market`. The shared helper runs on `core_call`,
+        // which this file calls 21 times without defining it (it lives in
+        // `contracts/treasury/src/lib.rs` — a pre-existing breakage of
+        // `cargo check -p resolver` that this PR discloses rather than repairs).
+        // Issue #22's paths stay self-contained so they stand on their own.
+        let market = Self::core_market(&env, market_id)?;
+        if commitment != market.resolution_hash {
+            return Err(Error::SpecHashMismatch);
+        }
+        Self::store_rule(&env, market_id, &ResolutionSpec::Signers(spec), market.close_time);
+        Self::persist(&env, &DataKey::EarlyCloseSpec(market_id), &early_close);
+        EarlyCloseSpecRegistered {
+            market_id,
+            early_close_threshold: early_close.early_close_threshold,
+            early_close_window: early_close.early_close_window,
+            late_trade_policy: early_close.late_trade_policy,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// One signer's vote that the underlying event already happened, at
+    /// `event_time` (issue #22).
+    ///
+    /// The event time is an evidentiary claim, so votes must agree *exactly*
+    /// with the first one cast (the issue asks for "match or take the maximum";
+    /// matching is what is auditable — a maximum would let a single late voter
+    /// silently move refunds, and a signer who believes a different instant is
+    /// the true one should attest `Invalid` on the outcome instead). One vote
+    /// per signer, `event_time` within `[now - MAX_BACKDATE_SECS, now]`, and the
+    /// market must still have a live trading window to shorten.
+    ///
+    /// Reaching `early_close_threshold` writes the proposal and starts the
+    /// guardian's chance to object; it does **not** halt anything yet.
+    pub fn propose_early_close(
+        env: Env,
+        market_id: u64,
+        signer: Address,
+        event_time: u64,
+    ) -> Result<(), Error> {
+        signer.require_auth();
+        let spec = Self::load_early_close_spec(&env, market_id)?;
+        let cfg: SignerConfig = Self::load(&env, DataKey::Signers(market_id))?;
+        if !Self::contains(&cfg.signers, &signer) {
+            return Err(Error::NotSigner);
+        }
+
+        let storage = env.storage().persistent();
+        if storage.has(&DataKey::EarlyCloseApplied(market_id))
+            || Self::load_early_close_proposal(&env, market_id).is_some()
+        {
+            return Err(Error::AlreadyEarlyClosed);
+        }
+        if storage.has(&DataKey::EarlyCloseVote(market_id, signer.clone())) {
+            // Reuses the outcome path's code: one signature per signer per
+            // round, for the same reason.
+            return Err(Error::AlreadyAttested);
+        }
+
+        let market = Self::core_market(&env, market_id)?;
+        let now = env.ledger().timestamp();
+        // Either the nominal close has passed (nothing left to shorten) or the
+        // market is no longer open; both are "too late", and a halt against a
+        // resolved/void market would be rejected by market-core anyway.
+        if now >= Self::effective_close(&env, market_id, market.close_time)
+            || market.status != market_core::MarketStatus::Open
+        {
+            return Err(Error::EarlyCloseTooLate);
+        }
+        if !Self::event_time_is_usable(now, event_time) {
+            return Err(Error::EventTimeMismatch);
+        }
+
+        let event_key = DataKey::EarlyCloseEvent(market_id);
+        if let Some(under_vote) = storage.get::<_, u64>(&event_key) {
+            if under_vote != event_time {
+                return Err(Error::EventTimeMismatch);
+            }
+        } else {
+            Self::persist(&env, &event_key, &event_time);
+        }
+        Self::persist(
+            &env,
+            &DataKey::EarlyCloseVote(market_id, signer),
+            &event_time,
+        );
+        let count_key = DataKey::EarlyCloseCount(market_id);
+        let votes: u32 = storage.get(&count_key).unwrap_or(0) + 1;
+        Self::persist(&env, &count_key, &votes);
+
+        if votes >= spec.early_close_threshold {
+            let proposal = EarlyCloseProposal {
+                event_time,
+                proposed_at: now,
+            };
+            Self::persist(&env, &DataKey::EarlyCloseProposal(market_id), &proposal);
+            EarlyCloseProposed {
+                market_id,
+                event_time,
+                proposed_at: now,
+                votes,
+            }
+            .publish(&env);
+        }
+        Ok(())
+    }
+
+    /// Settles an early-close proposal once its dispute window elapsed and asks
+    /// market-core to record the halt (issue #22). Permissionless, like
+    /// `finalize_signers`: the votes, not the caller, carry the authority.
+    ///
+    /// `halt_trading` is dispatched **by name** through
+    /// `env.try_invoke_contract`, not through the generated `MarketCoreClient`.
+    /// The client is built from the `market_core.wasm` vendored in this crate
+    /// and pinned by sha256, and that blob predates `halt_trading`, so the
+    /// method simply does not exist in its spec. A dynamic call needs no
+    /// compile-time interface, which means the resolution works unchanged
+    /// against a deployed core once somebody with stellar-cli 27.1.0 refreshes
+    /// the blob — and against today's blob it fails loudly
+    /// (`HaltRejected`, leaving the proposal intact for the guardian) instead of
+    /// silently no-op-ing a halt the market never received.
+    pub fn finalize_early_close(env: Env, market_id: u64) -> Result<u64, Error> {
+        let spec = Self::load_early_close_spec(&env, market_id)?;
+        let proposal = Self::load_early_close_proposal(&env, market_id).ok_or(Error::NoProposal)?;
+        if env.ledger().timestamp() < proposal.proposed_at.saturating_add(spec.early_close_window) {
+            return Err(Error::DisputeWindowOpen);
+        }
+        if Self::load_early_close_applied(&env, market_id).is_some() {
+            return Err(Error::AlreadyEarlyClosed);
+        }
+
+        let market_core: Address = Self::instance_get(&env, DataKey::MarketCore)?;
+        Self::call_halt_trading(&env, &market_core, market_id, proposal.event_time)?;
+
+        // Applied. Remember the instant locally (this is what `attest` now gates
+        // on) and clear the round so nothing can be re-finalised or re-cancelled.
+        let storage = env.storage().persistent();
+        Self::persist(
+            &env,
+            &DataKey::EarlyCloseApplied(market_id),
+            &proposal.event_time,
+        );
+        storage.remove(&DataKey::EarlyCloseProposal(market_id));
+        storage.remove(&DataKey::EarlyCloseEvent(market_id));
+        storage.remove(&DataKey::EarlyCloseCount(market_id));
+        let cfg: SignerConfig = Self::load(&env, DataKey::Signers(market_id))?;
+        for signer in cfg.signers.iter() {
+            storage.remove(&DataKey::EarlyCloseVote(market_id, signer));
+        }
+        EarlyCloseFinalized {
+            market_id,
+            effective_at: proposal.event_time,
+            halted_at: env.ledger().timestamp(),
+            late_trade_policy: spec.late_trade_policy,
+        }
+        .publish(&env);
+        Ok(proposal.event_time)
+    }
+
+    /// The guardian blocks a pending early close while its dispute window is
+    /// still open (issue #22), which is the anti-grief valve: the worst a
+    /// captured signer majority can do is freeze trading, and that freeze is
+    /// visible and cancellable before it lands.
+    ///
+    /// Unlike `cancel_proposal` this clears the *votes* as well as the proposal
+    /// (the issue requires it: a stale set of votes for a rejected event time
+    /// must not count towards the next round), and it deliberately does **not**
+    /// consume `MAX_CANCELS_PER_MARKET`: that budget bounds churn of an outcome
+    /// proposal, whereas a guardian refusing a halt cannot strand a market —
+    /// trading simply continues to `close_time`, and resolution is untouched.
+    pub fn cancel_early_close(
+        env: Env,
+        market_id: u64,
+        reason: GuardianReason,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        // Same authority as `cancel_proposal`: "a proposal is pending and its
+        // window is open". No new variant, so no existing consumer changes.
+        if reason != GuardianReason::DisputeUpheld {
+            return Err(Error::GuardianNotAllowed);
+        }
+        let spec = Self::load_early_close_spec(&env, market_id)?;
+        let proposal = Self::load_early_close_proposal(&env, market_id).ok_or(Error::NoProposal)?;
+        if env.ledger().timestamp() >= proposal.proposed_at.saturating_add(spec.early_close_window)
+        {
+            return Err(Error::DisputeWindowClosed);
+        }
+
+        let storage = env.storage().persistent();
+        storage.remove(&DataKey::EarlyCloseProposal(market_id));
+        storage.remove(&DataKey::EarlyCloseEvent(market_id));
+        storage.remove(&DataKey::EarlyCloseCount(market_id));
+        let cfg: SignerConfig = Self::load(&env, DataKey::Signers(market_id))?;
+        for signer in cfg.signers.iter() {
+            storage.remove(&DataKey::EarlyCloseVote(market_id, signer));
+        }
+        GuardianAction {
+            market_id,
+            action: GuardianActionKind::CancelProposal,
+            reason,
+            at: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        EarlyCloseCancelled {
+            market_id,
+            event_time: proposal.event_time,
+            cancelled_at: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The market's early-close authority, `None` when it committed to plain
+    /// `Signers` (or another mode): then every #22 entrypoint is closed to it.
+    pub fn get_early_close_spec(env: Env, market_id: u64) -> Option<EarlyCloseSignerSpec> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EarlyCloseSpec(market_id))
+    }
+
+    /// The pending early close, if any.
+    pub fn get_early_close_proposal(env: Env, market_id: u64) -> Option<EarlyCloseProposal> {
+        Self::load_early_close_proposal(&env, market_id)
+    }
+
+    /// Votes cast in the current early-close round.
+    pub fn get_early_close_votes(env: Env, market_id: u64) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EarlyCloseCount(market_id))
+            .unwrap_or(0)
+    }
+
+    /// The `event_time` that was actually applied to market-core, `None` until
+    /// `finalize_early_close` succeeds.
+    pub fn get_applied_early_close(env: Env, market_id: u64) -> Option<u64> {
+        Self::load_early_close_applied(&env, market_id)
+    }
+
+    /// When this market's trading really ends, as the resolver sees it (issue
+    /// #22): `min(close_time, applied halt)`. Reads the nominal close through
+    /// the same generated `get_market` call the attestation path already uses,
+    /// so it works against the pinned blob.
+    pub fn get_effective_close(env: Env, market_id: u64) -> Result<u64, Error> {
+        let market = Self::core_market(&env, market_id)?;
+        Ok(Self::effective_close(&env, market_id, market.close_time))
+    }
+
     /// Challenges the current proposal of a `SignersDisputable` market while
     /// its dispute window is still open (strictly before `proposed_at +
     /// dispute_window`, the instant `finalize_signers` becomes callable). The
@@ -3804,9 +4330,9 @@ impl Resolver {
         Ok(())
     }
 
-    /// #149: escrows `amount` of the bounty token for `market_id`. Anyone may
-    /// fund a market before its `close_time`. An escrow has a single funder
-    /// (refunds go back to it), so a top-up must come from that same address.
+    /// #149/#514: escrows `amount` of the bounty token for `market_id`. Anyone may
+    /// fund a market before its `close_time`. Multiple funders are supported;
+    /// each funder can top up. First contribution must meet the minimum.
     pub fn fund_bounty(
         env: Env,
         funder: Address,
@@ -3827,38 +4353,49 @@ impl Resolver {
         if Self::resolution_state(&env, market_id).is_terminal() {
             return Err(Error::AlreadyFinalized);
         }
-        let key = DataKey::Bounty(market_id);
-        let total = match env.storage().persistent().get::<_, BountyEscrow>(&key) {
-            Some(escrow) => {
-                if escrow.funder != funder {
-                    return Err(Error::BountyFunderMismatch);
-                }
-                escrow
-                    .amount
-                    .checked_add(amount)
-                    .ok_or(Error::InvalidBounty)?
+
+        let mut pool = Self::load_or_convert_pool(&env, market_id);
+        if pool.status != BountyStatus::Open {
+            return Err(Error::AlreadyFinalized);
+        }
+        let share_key = DataKey::BountyShare(market_id, funder.clone());
+        let prev: i128 = env
+            .storage()
+            .persistent()
+            .get(&share_key)
+            .unwrap_or(0);
+        if prev == 0 {
+            if amount < MIN_BOUNTY_CONTRIBUTION {
+                return Err(Error::BountyBelowMinimum);
             }
-            None => amount,
-        };
+            if pool.funders >= MAX_BOUNTY_FUNDERS {
+                return Err(Error::BountyFundersFull);
+            }
+            pool.funders = pool.funders.checked_add(1).ok_or(Error::InvalidBounty)?;
+        }
+        pool.total = pool
+            .total
+            .checked_add(amount)
+            .ok_or(Error::InvalidBounty)?;
+
         token::Client::new(&env, &token).transfer(
             &funder,
             env.current_contract_address(),
             &amount,
         );
-        env.storage().persistent().set(
-            &key,
-            &BountyEscrow {
-                amount: total,
-                funder: funder.clone(),
-                paid: false,
-            },
-        );
-        ttl::bump_persistent(&env, &key, ttl::market_target(&env, market.close_time));
+        let new_share = prev.checked_add(amount).ok_or(Error::InvalidBounty)?;
+        env.storage().persistent().set(&share_key, &new_share);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BountyV2(market_id), &pool);
+        let target = ttl::market_target(&env, market.close_time);
+        ttl::bump_persistent(&env, &share_key, target);
+        ttl::bump_persistent(&env, &DataKey::BountyV2(market_id), target);
         BountyFunded {
             market_id,
             funder,
             amount,
-            total,
+            total: pool.total,
         }
         .publish(&env);
         Ok(())
@@ -3888,33 +4425,78 @@ impl Resolver {
         Ok(outcome)
     }
 
-    /// #149: returns an unpaid escrow to its funder once the market is final.
-    /// This covers a market finalized through `resolve_price` or
-    /// `finalize_signers` rather than their `_for` variants, which would
-    /// otherwise leave the escrow stranded. Returns the amount refunded.
+    /// #514: returns an unpaid bounty share to `funder` once the market is final.
+    /// If the market finalized without a `_for` payout, the pool is lazily flipped
+    /// to `Refundable`. Returns the amount refunded (0 if already paid out).
     pub fn reclaim_bounty(env: Env, funder: Address, market_id: u64) -> Result<i128, Error> {
         funder.require_auth();
         if !Self::resolution_state(&env, market_id).is_terminal() {
             return Err(Error::BountyNotFinal);
         }
-        let escrow: BountyEscrow = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Bounty(market_id))
-            .ok_or(Error::NoBounty)?;
-        if escrow.funder != funder {
-            return Err(Error::BountyFunderMismatch);
+        let mut pool = Self::load_or_convert_pool(&env, market_id);
+        if pool.status == BountyStatus::Open {
+            pool.status = BountyStatus::Refundable;
+            env.storage()
+                .persistent()
+                .set(&DataKey::BountyV2(market_id), &pool);
         }
-        let amount = Self::release_bounty(&env, market_id, &funder)?;
-        if amount > 0 {
-            BountyRefunded {
-                market_id,
-                funder,
-                amount,
+        let share_key = DataKey::BountyShare(market_id, funder.clone());
+        let share: i128 = env.storage().persistent().get(&share_key).unwrap_or(0);
+        if pool.status == BountyStatus::Paid {
+            if share > 0 {
+                env.storage().persistent().remove(&share_key);
             }
-            .publish(&env);
+            return Ok(0);
         }
-        Ok(amount)
+        if share <= 0 {
+            return Err(Error::NoBounty);
+        }
+        // remove share and decrement pool
+        env.storage().persistent().remove(&share_key);
+        pool.total = pool.total.checked_sub(share).ok_or(Error::InvalidBounty)?;
+        pool.funders = pool.funders.checked_sub(1).ok_or(Error::InvalidBounty)?;
+        if pool.funders == 0 && pool.total == 0 {
+            env.storage().persistent().remove(&DataKey::BountyV2(market_id));
+        } else {
+            env.storage()
+                .persistent()
+                .set(&DataKey::BountyV2(market_id), &pool);
+        }
+        let token = Self::bounty_token(&env)?;
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &funder,
+            &share,
+        );
+        BountyRefunded {
+            market_id,
+            funder,
+            amount: share,
+        }
+        .publish(&env);
+        Ok(share)
+    }
+
+    /// Pure view: total bounty pool for a market, if any.
+    pub fn bounty_pool(env: Env, market_id: u64) -> Option<BountyPool> {
+        Self::load_pool_view(&env, market_id)
+    }
+
+    /// Pure view: a funder's share in a market bounty pool.
+    pub fn bounty_share(env: Env, market_id: u64, funder: Address) -> i128 {
+        if let Some((pool, _legacy)) = Self::load_pool_raw(&env, market_id) {
+            if let Some(legacy) = _legacy {
+                // legacy escrow has a single funder
+                return if legacy.funder == funder && !legacy.paid { legacy.amount } else { 0 };
+            }
+            // If pool is paid, shares may be stale but report 0 for convenience? keep stored.
+            return env
+                .storage()
+                .persistent()
+                .get(&DataKey::BountyShare(market_id, funder))
+                .unwrap_or(0);
+        }
+        0
     }
 
     /// Pure view: no TTL extensions. The instance and the market's entries
@@ -4190,33 +4772,93 @@ impl Resolver {
             .ok_or(Error::BountyTokenNotSet)
     }
 
-    /// #149: moves an unpaid escrow to `to` and marks it paid. The mark is
-    /// written before the transfer (effects before interactions). Returns the
-    /// amount moved, which is zero when there is no unpaid escrow.
-    fn release_bounty(env: &Env, market_id: u64, to: &Address) -> Result<i128, Error> {
-        let key = DataKey::Bounty(market_id);
-        let Some(mut escrow) = env.storage().persistent().get::<_, BountyEscrow>(&key) else {
+    fn load_pool_raw(env: &Env, market_id: u64) -> Option<(BountyPool, Option<BountyEscrow>)> {
+        if let Some(p) = env
+            .storage()
+            .persistent()
+            .get::<_, BountyPool>(&DataKey::BountyV2(market_id))
+        {
+            return Some((p, None));
+        }
+        env.storage()
+            .persistent()
+            .get::<_, BountyEscrow>(&DataKey::Bounty(market_id))
+            .map(|e| {
+                let status = if e.paid {
+                    BountyStatus::Paid
+                } else {
+                    BountyStatus::Open
+                };
+                (
+                    BountyPool {
+                        total: e.amount,
+                        funders: 1,
+                        status,
+                    },
+                    Some(e),
+                )
+            })
+    }
+
+    fn load_pool_view(env: &Env, market_id: u64) -> Option<BountyPool> {
+        Self::load_pool_raw(env, market_id).map(|(p, _)| p)
+    }
+
+    fn load_or_convert_pool(env: &Env, market_id: u64) -> BountyPool {
+        if let Some((pool, legacy)) = Self::load_pool_raw(env, market_id) {
+            if let Some(e) = legacy {
+                // Convert legacy single-funder escrow to V2 on first write.
+                let share_key = DataKey::BountyShare(market_id, e.funder.clone());
+                if pool.status != BountyStatus::Paid
+                    && !env.storage().persistent().has(&share_key)
+                    && e.amount > 0
+                {
+                    env.storage().persistent().set(&share_key, &e.amount);
+                }
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::BountyV2(market_id), &pool);
+                env.storage().persistent().remove(&DataKey::Bounty(market_id));
+            }
+            return pool;
+        }
+        BountyPool {
+            total: 0,
+            funders: 0,
+            status: BountyStatus::Open,
+        }
+    }
+
+    /// #514: pays the full pool to `to` when open. Shares remain for lazy cleanup.
+    fn pay_bounty_pool(env: &Env, market_id: u64, to: &Address) -> Result<i128, Error> {
+        let Some((mut pool, legacy)) = Self::load_pool_raw(env, market_id) else {
             return Ok(0);
         };
-        if escrow.paid || escrow.amount <= 0 {
+        if pool.status != BountyStatus::Open || pool.total <= 0 {
             return Ok(0);
         }
         let token = Self::bounty_token(env)?;
-        let amount = escrow.amount;
-        escrow.paid = true;
-        env.storage().persistent().set(&key, &escrow);
+        let amount = pool.total;
+        pool.status = BountyStatus::Paid;
+        // If legacy still present (no prior write), convert to V2 paid with no share.
+        if legacy.is_some() {
+            env.storage().persistent().remove(&DataKey::Bounty(market_id));
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::BountyV2(market_id), &pool);
         token::Client::new(env, &token).transfer(&env.current_contract_address(), to, &amount);
         Ok(amount)
     }
 
-    /// #149: pays the bounty to the caller whose successful resolution made the
+    /// #149/#514: pays the bounty to the caller whose successful resolution made the
     /// market final. A non-terminal market pays nothing, though a successful
     /// resolution always leaves it terminal.
     fn pay_finalizer(env: &Env, market_id: u64, caller: &Address) -> Result<(), Error> {
         if !Self::resolution_state(env, market_id).is_terminal() {
             return Ok(());
         }
-        let amount = Self::release_bounty(env, market_id, caller)?;
+        let amount = Self::pay_bounty_pool(env, market_id, caller)?;
         if amount > 0 {
             BountyPaid {
                 market_id,
@@ -4228,24 +4870,31 @@ impl Resolver {
         Ok(())
     }
 
-    /// #149: refunds an unpaid escrow to its funder, used when a market is voided.
+    /// #514: marks an unpaid bounty refundable. No token transfer (pull-based refunds).
     fn refund_bounty(env: &Env, market_id: u64) -> Result<(), Error> {
-        let Some(escrow) = env
-            .storage()
-            .persistent()
-            .get::<_, BountyEscrow>(&DataKey::Bounty(market_id))
-        else {
+        let Some((mut pool, legacy)) = Self::load_pool_raw(env, market_id) else {
             return Ok(());
         };
-        let amount = Self::release_bounty(env, market_id, &escrow.funder)?;
-        if amount > 0 {
-            BountyRefunded {
-                market_id,
-                funder: escrow.funder,
-                amount,
-            }
-            .publish(env);
+        if pool.status != BountyStatus::Open || pool.total <= 0 {
+            return Ok(());
         }
+        pool.status = BountyStatus::Refundable;
+        if let Some(e) = legacy {
+            // convert legacy escrow so funder can reclaim via share key
+            let share_key = DataKey::BountyShare(market_id, e.funder.clone());
+            if !env.storage().persistent().has(&share_key) && e.amount > 0 {
+                env.storage().persistent().set(&share_key, &e.amount);
+            }
+            env.storage().persistent().remove(&DataKey::Bounty(market_id));
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::BountyV2(market_id), &pool);
+        BountyRefundable {
+            market_id,
+            total: pool.total,
+        }
+        .publish(env);
         Ok(())
     }
 
@@ -4420,6 +5069,143 @@ impl Resolver {
             proposed_at: proposal.proposed_at,
         }
         .publish(env);
+    }
+
+    // ----- #22 event-driven early close: private helpers --------------------
+
+    /// The market record, read through the generated client. Issue #22 needs
+    /// the nominal close and the status; the *effective* close is deliberately
+    /// not read back from market-core, because the `market_core.wasm` vendored
+    /// here predates `get_effective_close` — see `DataKey::EarlyCloseApplied`.
+    fn core_market(env: &Env, market_id: u64) -> Result<market_core::Market, Error> {
+        let market_core: Address = Self::instance_get(env, DataKey::MarketCore)?;
+        match MarketCoreClient::new(env, &market_core).try_get_market(&market_id) {
+            Ok(Ok(market)) => Ok(market),
+            // Unknown market or unreadable core: either way the caller cannot
+            // proceed. Kept distinct from `MarketNotConfigured`, which means
+            // "this resolver holds no rule for the market".
+            _ => Err(Error::CoreUnavailable),
+        }
+    }
+
+    fn load_early_close_spec(env: &Env, market_id: u64) -> Result<EarlyCloseSignerSpec, Error> {
+        let storage = env.storage().persistent();
+        let key = DataKey::EarlyCloseSpec(market_id);
+        // `WrongMode` is the code every other "this market's authority is a
+        // different kind" path already returns (`record_attestation` uses it for
+        // weighted and hybrid markets) and is what issue #22 names for "no
+        // committed early-close variant".
+        let spec: EarlyCloseSignerSpec = storage.get(&key).ok_or(Error::WrongMode)?;
+        storage.extend_ttl(&key, BUMP_THRESHOLD, BUMP_TO);
+        Ok(spec)
+    }
+
+    fn load_early_close_proposal(env: &Env, market_id: u64) -> Option<EarlyCloseProposal> {
+        let storage = env.storage().persistent();
+        let key = DataKey::EarlyCloseProposal(market_id);
+        let proposal: Option<EarlyCloseProposal> = storage.get(&key);
+        if proposal.is_some() {
+            storage.extend_ttl(&key, BUMP_THRESHOLD, BUMP_TO);
+        }
+        proposal
+    }
+
+    fn load_early_close_applied(env: &Env, market_id: u64) -> Option<u64> {
+        let storage = env.storage().persistent();
+        let key = DataKey::EarlyCloseApplied(market_id);
+        let applied: Option<u64> = storage.get(&key);
+        if applied.is_some() {
+            storage.extend_ttl(&key, BUMP_THRESHOLD, BUMP_TO);
+        }
+        applied
+    }
+
+    /// The effective-close rule as a pure function, so it is testable on a host
+    /// that cannot accept a halt (see [`Self::attestation_gate`]).
+    fn effective_close_of(nominal_close: u64, applied: Option<u64>) -> u64 {
+        match applied {
+            // Clamped: a halt may only move the close earlier, so a corrupt or
+            // later value can never extend a market's life.
+            Some(at) if at < nominal_close => at,
+            _ => nominal_close,
+        }
+    }
+
+    fn effective_close(env: &Env, market_id: u64, nominal_close: u64) -> u64 {
+        let applied = Self::load_early_close_applied(env, market_id);
+        Self::effective_close_of(nominal_close, applied)
+    }
+
+    /// `attest`'s timing gate (issue #22): the market must be past its
+    /// **effective** close, so an applied early halt unlocks attestation while
+    /// the nominal `close_time` is still in the future. With no halt recorded
+    /// locally this is the pre-#22 comparison `now < market.close_time`,
+    /// unchanged — including its boundary.
+    ///
+    /// Note the evidence check further down `record_attestation` still compares
+    /// `trace.published_at` to the *nominal* close. Leaving it is deliberate:
+    /// `EvidenceTooEarly` guards against reasoning written before the market was
+    /// due, and tightening it to an early close would reject traces that are
+    /// perfectly good evidence for the halt. Widening it is a follow-up.
+    fn attestation_gate(now: u64, nominal_close: u64, applied: Option<u64>) -> Result<(), Error> {
+        if now < Self::effective_close_of(nominal_close, applied) {
+            Err(Error::MarketNotClosed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The window an `event_time` claim may land in: `[now - MAX_BACKDATE_SECS,
+    /// now]`. The upper bound is what makes the claim a *record* of something
+    /// that already happened rather than a schedule (market-core enforces the
+    /// same shape on `halt_trading`'s `effective_at`, so a vote accepted here
+    /// is never rejected there for being in the future); the lower bound is
+    /// `MAX_BACKDATE_SECS`, so a halt cannot reach back further than the seven
+    /// days the signer grace period already tolerates late trading. Pure, so
+    /// the boundary is testable without a live market-core.
+    fn event_time_is_usable(now: u64, event_time: u64) -> bool {
+        event_time <= now && event_time >= now.saturating_sub(MAX_BACKDATE_SECS)
+    }
+
+    /// `early_close_threshold` may make freezing a market harder than resolving
+    /// it, never easier (issue #22 §7): the set that can halt trading must be at
+    /// least as large as the set that can propose an outcome, and it must exist.
+    fn validate_early_close_spec(
+        cfg: &SignerConfig,
+        spec: &EarlyCloseSignerSpec,
+    ) -> Result<(), Error> {
+        if spec.early_close_threshold == 0
+            || spec.early_close_threshold < cfg.threshold
+            || spec.early_close_threshold > cfg.signers.len()
+            || spec.early_close_window == 0
+        {
+            return Err(Error::InvalidConfig);
+        }
+        Ok(())
+    }
+
+    /// Dynamic `market_core::halt_trading(market_id, effective_at)`; see
+    /// [`Self::finalize_early_close`] for why the generated client cannot be
+    /// used. Same name-dispatch pattern as `treasury::core_trade`.
+    fn call_halt_trading(
+        env: &Env,
+        market_core: &Address,
+        market_id: u64,
+        effective_at: u64,
+    ) -> Result<(), Error> {
+        let args: Vec<Val> = vec![env, market_id.into_val(env), effective_at.into_val(env)];
+        match env.try_invoke_contract::<(), soroban_sdk::Error>(
+            market_core,
+            &Symbol::new(env, "halt_trading"),
+            args,
+        ) {
+            Ok(Ok(_)) => Ok(()),
+            // Covers "this core has no halt_trading export" (the pinned blob),
+            // "the market is not open" and "a halt is already applied". The
+            // proposal survives so the guardian can cancel or a signer can
+            // retry once the market's state is understood.
+            _ => Err(Error::HaltRejected),
+        }
     }
 
     fn signer_authority(env: &Env, market_id: u64) -> Result<SignerAuthority, Error> {
@@ -5331,6 +6117,8 @@ impl Resolver {
             DataKey::HybridV2(_) => "market",
             DataKey::BountyToken => "global",
             DataKey::Bounty(_) => "market",
+            DataKey::BountyV2(_) => "market",
+            DataKey::BountyShare(_, _) => "market",
             // #326
             DataKey::SigSeenV2(_, _, _) => "market",
             DataKey::WeightV2(_, _, _) => "market",
@@ -5347,6 +6135,12 @@ impl Resolver {
             DataKey::PendingGuardianAct(_) => "market",
             DataKey::GuardianVeto(_, _) => "market",
             DataKey::Quorum(_) => "market",
+            DataKey::EarlyCloseSpec(_)
+            | DataKey::EarlyCloseEvent(_)
+            | DataKey::EarlyCloseVote(_, _)
+            | DataKey::EarlyCloseCount(_)
+            | DataKey::EarlyCloseProposal(_)
+            | DataKey::EarlyCloseApplied(_) => "market",
         }
     }
 
@@ -5764,9 +6558,19 @@ impl Resolver {
         // Before any write: this is what keeps an `Invalid` proposal (and so
         // `void_market`, which has no close-time guard) from existing before
         // close.
-        if env.ledger().timestamp() < market.close_time {
-            return Err(Error::MarketNotClosed);
-        }
+        //
+        // Issue #22: the gate is the market's *effective* close, so signers can
+        // attest as soon as an early halt has ended trading instead of waiting
+        // out the nominal `close_time`. The halt is read from this contract's
+        // own record of applying it (`DataKey::EarlyCloseApplied`), never from
+        // market-core: the vendored blob has no `early_close` field to decode
+        // and no `get_effective_close` to call. With no halt applied the
+        // comparison is `now < market.close_time`, exactly as before.
+        Self::attestation_gate(
+            env.ledger().timestamp(),
+            market.close_time,
+            Self::load_early_close_applied(env, market_id),
+        )?;
 
         if let Some(trace_id) = evidence {
             if policy == EvidencePolicy::Disabled {
@@ -6092,6 +6896,31 @@ mod test {
         }
     }
 
+    /// #480 / ADR 0006: own codes sit in 1001..=1099, mapped callee codes in
+    /// 1101..=1199; the literals cannot use the base constants
+    /// (`#[contracterror]` requires literals), so pin them here.
+    #[test]
+    fn error_codes_follow_adr_0006() {
+        assert_eq!(Error::NotInitialized as u32, RESOLVER_ERROR_BASE + 1);
+        assert_eq!(Error::AlreadyVetoed as u32, RESOLVER_ERROR_BASE + 56);
+        assert_eq!(Error::MarketCoreMarketNotFound as u32, RESOLVER_MAPPED_BASE + 1);
+        assert_eq!(Error::RegistryCallFailed as u32, RESOLVER_MAPPED_BASE + 13);
+        assert!(Error::RegistryCallFailed as u32 <= 1199);
+    }
+
+    #[test]
+    fn map_market_core_error_uses_mapped_range() {
+        assert_eq!(
+            map_market_core_error(market_core::Error::MarketNotFound) as u32,
+            1101
+        );
+        // Anything outside the named table collapses to MarketCoreCallFailed.
+        assert_eq!(
+            map_market_core_error(market_core::Error::Paused) as u32,
+            1112
+        );
+    }
+
     /// Re-runs existing scenario tests (`#[test]` functions are plain functions
     /// too) once per market-core registration, as `<name>::wasm` and
     /// `<name>::native`.
@@ -6232,13 +7061,24 @@ mod test {
         pub(crate) signer_b: Address,
         pub(crate) reflector_id: Address,
         pub(crate) spec: ResolutionSpec,
+    pub struct Fixture {
+        pub env: Env,
+        pub admin: Address,
+        pub resolver: ResolverClient<'static>,
+        pub resolver_id: Address,
+        pub market_core: MarketCoreClient<'static>,
+        pub market_id: u64,
+        pub signer_a: Address,
+        pub signer_b: Address,
+        pub reflector_id: Address,
+        pub spec: ResolutionSpec,
     }
 
     /// Builds a market whose `resolution_hash` commits to whatever
     /// `ResolutionSpec` the closure returns, mirroring the real flow: the
     /// creator decides the resolution rule up front, then it is revealed
     /// later via `register_price_spec` / `register_signer_spec`.
-    fn fixture(
+    pub fn fixture(
         spec_fn: impl FnOnce(&Env, &Address, &Address, &Address) -> ResolutionSpec,
     ) -> Fixture {
         fixture_with(spec_fn, |env, spec, _market_core| {
@@ -6247,7 +7087,7 @@ mod test {
     }
 
     /// [`fixture`] with a custom market `close_time`, for grid-alignment tests.
-    pub(crate) fn fixture_at(
+    pub fn fixture_at(
         close_time: u64,
         spec_fn: impl FnOnce(&Env, &Address, &Address, &Address) -> ResolutionSpec,
     ) -> Fixture {
@@ -6259,14 +7099,14 @@ mod test {
     /// Like [`fixture`], but `commit` chooses the `resolution_hash` the market
     /// is created with, given the rule and the market-core address, so V2
     /// envelopes can be committed to.
-    fn fixture_with(
+    pub fn fixture_with(
         spec_fn: impl FnOnce(&Env, &Address, &Address, &Address) -> ResolutionSpec,
         commit: impl FnOnce(&Env, &ResolutionSpec, &Address) -> BytesN<32>,
     ) -> Fixture {
         fixture_close_with(2_000, spec_fn, commit)
     }
 
-    fn fixture_close_with(
+    pub fn fixture_close_with(
         close_time: u64,
         spec_fn: impl FnOnce(&Env, &Address, &Address, &Address) -> ResolutionSpec,
         commit: impl FnOnce(&Env, &ResolutionSpec, &Address) -> BytesN<32>,
@@ -6536,7 +7376,7 @@ mod test {
         }
     }
 
-    fn signer_spec(env: &Env, a: &Address, b: &Address) -> SignerConfig {
+    pub fn signer_spec(env: &Env, a: &Address, b: &Address) -> SignerConfig {
         SignerConfig {
             signers: Vec::from_array(env, [a.clone(), b.clone()]),
             threshold: 2,
@@ -6596,28 +7436,40 @@ mod test {
     #[test]
     fn fund_bounty_escrows_tokens_in_resolver() {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 500);
+        let funder = funded_bounty(&f, 10_000_000);
         let collateral = f.market_core.get_config().collateral;
         let coll = token::Client::new(&f.env, &collateral);
-        assert_eq!(coll.balance(&f.resolver_id), 500);
+        assert_eq!(coll.balance(&f.resolver_id), 10_000_000);
         assert_eq!(coll.balance(&funder), 0);
 
-        // A top-up from the same funder adds to the one escrow.
-        StellarAssetClient::new(&f.env, &collateral).mint(&funder, &250);
-        f.resolver.fund_bounty(&funder, &f.market_id, &250);
-        assert_eq!(coll.balance(&f.resolver_id), 750);
+        // A top-up from the same funder adds to the pool.
+        StellarAssetClient::new(&f.env, &collateral).mint(&funder, &5_000_000);
+        f.resolver.fund_bounty(&funder, &f.market_id, &5_000_000);
+        assert_eq!(coll.balance(&f.resolver_id), 15_000_000);
     }
 
     // spec: RS-FUND_BOUNTY-PRE-3, RS-FUND_BOUNTY-PRE-4, RS-FUND_BOUNTY-ERR-3, RS-FUND_BOUNTY-ERR-4
     #[test]
-    fn fund_bounty_rejects_second_funder_and_non_positive_amounts() {
+    fn fund_bounty_allows_multiple_funders_and_rejects_invalid_amounts() {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 500);
+        let funder = funded_bounty(&f, 10_000_000);
         let other = Address::generate(&f.env);
+        let collateral = f.market_core.get_config().collateral;
+        StellarAssetClient::new(&f.env, &collateral).mint(&other, &10_000_000);
+        // A second funder can contribute (no first-funder lock).
+        f.resolver.fund_bounty(&other, &f.market_id, &10_000_000);
+        let pool = f.resolver.bounty_pool(&f.market_id).unwrap();
+        assert_eq!(pool.total, 20_000_000);
+        assert_eq!(pool.funders, 2);
+
+        // A too-small first contribution is rejected.
+        let tiny = Address::generate(&f.env);
+        StellarAssetClient::new(&f.env, &collateral).mint(&tiny, &1);
         assert_eq!(
-            f.resolver.try_fund_bounty(&other, &f.market_id, &10),
-            Err(Ok(Error::BountyFunderMismatch))
+            f.resolver.try_fund_bounty(&tiny, &f.market_id, &1),
+            Err(Ok(Error::BountyBelowMinimum))
         );
+        // Non-positive amounts are rejected.
         assert_eq!(
             f.resolver.try_fund_bounty(&funder, &f.market_id, &0),
             Err(Ok(Error::InvalidBounty))
@@ -6654,7 +7506,7 @@ mod test {
     #[test]
     fn resolve_price_for_pays_bounty_once() {
         let f = price_fixture(2_500, 1_999);
-        let funder = funded_bounty(&f, 300);
+        let funder = funded_bounty(&f, 10_000_000);
         let caller = Address::generate(&f.env);
         let collateral = f.market_core.get_config().collateral;
         let coll = token::Client::new(&f.env, &collateral);
@@ -6664,7 +7516,7 @@ mod test {
             f.resolver.resolve_price_for(&caller, &f.market_id),
             Outcome::Yes
         );
-        assert_eq!(coll.balance(&caller), 300);
+        assert_eq!(coll.balance(&caller), 10_000_000);
         assert_eq!(coll.balance(&f.resolver_id), 0);
 
         // The market is final, so a second finalization pays nothing.
@@ -6672,7 +7524,7 @@ mod test {
             f.resolver.try_resolve_price_for(&caller, &f.market_id),
             Err(Ok(Error::AlreadyFinalized))
         );
-        assert_eq!(coll.balance(&caller), 300);
+        assert_eq!(coll.balance(&caller), 10_000_000);
         // The escrow was paid, so the funder has nothing left to reclaim.
         assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), 0);
     }
@@ -6682,7 +7534,7 @@ mod test {
     fn failed_resolution_pays_nothing_and_keeps_escrow() {
         // No spec is revealed, so resolution fails and the escrow must stay put.
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 300);
+        let funder = funded_bounty(&f, 10_000_000);
         let caller = Address::generate(&f.env);
         let collateral = f.market_core.get_config().collateral;
         let coll = token::Client::new(&f.env, &collateral);
@@ -6693,7 +7545,7 @@ mod test {
             .try_resolve_price_for(&caller, &f.market_id)
             .is_err());
         assert_eq!(coll.balance(&caller), 0);
-        assert_eq!(coll.balance(&f.resolver_id), 300);
+        assert_eq!(coll.balance(&f.resolver_id), 10_000_000);
         assert_eq!(
             f.resolver.try_reclaim_bounty(&funder, &f.market_id),
             Err(Ok(Error::BountyNotFinal))
@@ -6704,21 +7556,21 @@ mod test {
     #[test]
     fn reclaim_bounty_refunds_funder_after_unpaid_finalization() {
         let f = price_fixture(2_500, 1_999);
-        let funder = funded_bounty(&f, 300);
+        let funder = funded_bounty(&f, 10_000_000);
         f.env.ledger().set_timestamp(2_000);
         // Plain `resolve_price` does not pay the bounty to anyone.
         assert_eq!(f.resolver.resolve_price(&f.market_id), Outcome::Yes);
 
-        assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), 300);
+        assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), 10_000_000);
         let collateral = f.market_core.get_config().collateral;
-        assert_eq!(token::Client::new(&f.env, &collateral).balance(&funder), 300);
+        assert_eq!(token::Client::new(&f.env, &collateral).balance(&funder), 10_000_000);
     }
 
     // spec: RS-REFUND_BOUNTY-PRE-1, RS-REFUND_BOUNTY-POST-1, RS-REFUND_BOUNTY-POST-2, RS-REFUND_BOUNTY-EVT-1
     #[test]
-    fn guardian_void_refunds_bounty_to_funder() {
+    fn guardian_void_makes_bounty_refundable_without_push_transfer() {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
-        let funder = funded_bounty(&f, 300);
+        let funder = funded_bounty(&f, 10_000_000);
         // Never revealed, so the guardian may void once the reveal grace ends.
         f.env
             .ledger()
@@ -6728,7 +7580,11 @@ mod test {
 
         let collateral = f.market_core.get_config().collateral;
         let coll = token::Client::new(&f.env, &collateral);
-        assert_eq!(coll.balance(&funder), 300);
+        // No push transfer during void; funder pulls their own share.
+        assert_eq!(coll.balance(&funder), 0);
+        assert_eq!(coll.balance(&f.resolver_id), 10_000_000);
+        assert_eq!(f.resolver.reclaim_bounty(&funder, &f.market_id), 10_000_000);
+        assert_eq!(coll.balance(&funder), 10_000_000);
         assert_eq!(coll.balance(&f.resolver_id), 0);
     }
 
@@ -6996,7 +7852,7 @@ mod test {
     /// `close_time` in the fixture is 2_000.
     const DEADLINE: u64 = 2_000 + RESOLUTION_GRACE_SECS;
 
-    fn signer_fixture() -> Fixture {
+    pub fn signer_fixture() -> Fixture {
         let f = fixture(|env, _r, a, b| ResolutionSpec::Signers(signer_spec(env, a, b)));
         let ResolutionSpec::Signers(spec) = f.spec.clone() else {
             unreachable!()
@@ -7005,7 +7861,7 @@ mod test {
         f
     }
 
-    fn price_fixture(price: i128, price_timestamp: u64) -> Fixture {
+    pub fn price_fixture(price: i128, price_timestamp: u64) -> Fixture {
         let f = fixture(|env, reflector, _a, _b| ResolutionSpec::Price(price_spec(env, reflector)));
         let ResolutionSpec::Price(spec) = f.spec.clone() else {
             unreachable!()
@@ -8549,9 +9405,11 @@ mod test {
     #[test]
     fn committee_voided_event_emitted() {
         let f = signer_fixture();
+        std::println!("AFTER signer_fixture(): {:?}", f.env.events().all());
         f.env.ledger().set_timestamp(2_000);
         f.resolver
             .attest(&f.market_id, &f.signer_a, &AttestedOutcome::Invalid);
+        std::println!("AFTER attest: {:?}", f.env.events().all());
         f.resolver
             .attest(&f.market_id, &f.signer_b, &AttestedOutcome::Invalid);
         assert_eq!(
@@ -9757,9 +10615,11 @@ mod test {
     #[test]
     fn legacy_committee_without_epoch_start_pins_epoch_1() {
         let (f, _members) = committee_market(3, 2, 1);
-        f.env.storage()
-            .persistent()
-            .remove(&DataKey::EpochStart(0, 1));
+        f.env.as_contract(&f.resolver_id, || {
+            f.env.storage()
+                .persistent()
+                .remove(&DataKey::EpochStart(0, 1));
+        });
         f.env.ledger().set_timestamp(2_000);
         let pinned = f.resolver.pin_committee_epoch(&f.market_id);
         assert_eq!(pinned.1, 1u32);
@@ -10902,6 +11762,8 @@ mod golden {
     use super::*;
     use crate::test::{fixture_at, Fixture};
     use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use super::test::*;
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke};
     use std::{format, string::String};
 
     const G1: &str = "GBAKBHXK7SV7C3HGY3DDYB4QWUEGL52SEF6OO77LAD672JVXD4QCYJLF";
@@ -11233,4 +12095,793 @@ mod golden {
         assert_eq!(a, b);
     }
 
+    // ----- #22: event-driven early close, resolver side ---------------------
+    //
+    // The halt itself is market-core's (`halt_trading`, covered in
+    // `contracts/market-core/src/lib.rs`). This section covers the resolver
+    // half: the commitment that grants the power, the signer quorum that
+    // exercises it, the guardian's window, and what every other resolver
+    // entrypoint does once a halt is on the record.
+    //
+    // One host limit shapes two of them and is worth stating plainly rather
+    // than designing around: the `market_core.wasm` vendored next to this crate
+    // predates `halt_trading` and is pinned by sha256, so `finalize_early_close`
+    // cannot succeed against it here. Where a test needs the state *after* a
+    // halt, it performs the same `DataKey::EarlyCloseApplied` write
+    // `finalize_early_close` performs after the core call, instead of pretending
+    // the pinned blob can accept one. `finalize_early_close`'s `HaltRejected`
+    // path is tested directly, because "fails loudly until the blob is
+    // refreshed" is itself the behaviour being claimed.
+
+    const EC_WINDOW: u64 = 50;
+
+    fn early_close_cfg(threshold: u32) -> EarlyCloseSignerSpec {
+        EarlyCloseSignerSpec {
+            early_close_threshold: threshold,
+            early_close_window: EC_WINDOW,
+            late_trade_policy: LateTradePolicy::AcceptAndDisclose,
+        }
+    }
+
+    /// A market committing to the #22 preimage: signer group *and* early-close
+    /// authority together, hashed under the resolver's own domain tag.
+    fn early_close_fixture(early: &EarlyCloseSignerSpec) -> Fixture {
+        let early = *early;
+        fixture_with(
+            |env, _reflector, a, b| ResolutionSpec::Signers(signer_spec(env, a, b)),
+            move |env, rule, _core| {
+                let ResolutionSpec::Signers(cfg) = rule else {
+                    unreachable!()
+                };
+                signer_with_early_close_hash(env, cfg, &early)
+            },
+        )
+    }
+
+    /// [`early_close_fixture`] with the rule already revealed, which is what
+    /// every later entrypoint requires.
+    fn registered_early_close_fixture(early: &EarlyCloseSignerSpec) -> Fixture {
+        let f = early_close_fixture(early);
+        let ResolutionSpec::Signers(cfg) = f.spec.clone() else {
+            unreachable!()
+        };
+        f.resolver
+            .register_signer_early_close_spec(&f.market_id, &cfg, early);
+        f
+    }
+
+    /// `early_close_threshold` votes agreeing on `event_time`, at `now`.
+    fn reach_early_close_quorum(f: &Fixture, now: u64, event_time: u64) {
+        f.env.ledger().set_timestamp(now);
+        f.resolver
+            .propose_early_close(&f.market_id, &f.signer_a, &event_time);
+        f.resolver
+            .propose_early_close(&f.market_id, &f.signer_b, &event_time);
+    }
+
+    #[test]
+    fn early_close_commitment_is_a_third_disjoint_hash_space() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        let cfg = signer_spec(&env, &a, &b);
+        let early = early_close_cfg(2);
+
+        let legacy = legacy_spec_hash(&env, &ResolutionSpec::Signers(cfg.clone()));
+        let ec = signer_with_early_close_hash(&env, &cfg, &early);
+        // The grant is never the hash a plain `Signers` market already holds, so
+        // no existing market can be reinterpreted as early-closable, and no
+        // existing spec-hash golden moves.
+        assert_ne!(legacy, ec);
+        assert_eq!(ec, signer_with_early_close_hash(&env, &cfg, &early));
+
+        // Every disclosed field is part of the commitment: none of them can be
+        // swapped after traders have relied on the hash.
+        assert_ne!(
+            ec,
+            signer_with_early_close_hash(&env, &cfg, &early_close_cfg(3))
+        );
+        let mut void_late = early;
+        void_late.late_trade_policy = LateTradePolicy::VoidIfLate;
+        assert_ne!(ec, signer_with_early_close_hash(&env, &cfg, &void_late));
+        let mut shorter = early;
+        shorter.early_close_window = EC_WINDOW - 1;
+        assert_ne!(ec, signer_with_early_close_hash(&env, &cfg, &shorter));
+    }
+
+    #[test]
+    fn early_close_and_plain_signers_commitments_are_not_interchangeable() {
+        // A market that committed to plain `Signers` cannot acquire the power.
+        let f = fixture(|env, _r, a, b| ResolutionSpec::Signers(signer_spec(env, a, b)));
+        let ResolutionSpec::Signers(cfg) = f.spec.clone() else {
+            unreachable!()
+        };
+        assert_eq!(
+            f.resolver.try_register_signer_early_close_spec(
+                &f.market_id,
+                &cfg,
+                &early_close_cfg(2)
+            ),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+
+        // And a market that committed to the #22 preimage is not revealed by the
+        // legacy entrypoint: the two authorities are chosen before creation, not
+        // negotiated afterwards.
+        let g = early_close_fixture(&early_close_cfg(2));
+        let ResolutionSpec::Signers(gcfg) = g.spec.clone() else {
+            unreachable!()
+        };
+        assert_eq!(
+            g.resolver.try_register_signer_spec(&g.market_id, &gcfg),
+            Err(Ok(Error::SpecHashMismatch))
+        );
+    }
+
+    #[test]
+    fn register_early_close_records_the_authority_it_grants() {
+        let early = early_close_cfg(2);
+        let f = early_close_fixture(&early);
+        let ResolutionSpec::Signers(cfg) = f.spec.clone() else {
+            unreachable!()
+        };
+        f.resolver
+            .register_signer_early_close_spec(&f.market_id, &cfg, &early);
+
+        // The disclosure half of "cannot spring it on traders": the grant is on
+        // the event log, not only in storage.
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            [soroban_sdk::Event::to_xdr(
+                &EarlyCloseSpecRegistered {
+                    market_id: f.market_id,
+                    early_close_threshold: 2,
+                    early_close_window: EC_WINDOW,
+                    late_trade_policy: LateTradePolicy::AcceptAndDisclose,
+                },
+                &f.env,
+                &f.resolver_id
+            )]
+        );
+        assert_eq!(f.resolver.get_early_close_spec(&f.market_id), Some(early));
+
+        // One reveal per market, like every other mode.
+        assert_eq!(
+            f.resolver
+                .try_register_signer_early_close_spec(&f.market_id, &cfg, &early),
+            Err(Ok(Error::MarketAlreadyConfigured))
+        );
+    }
+
+    #[test]
+    fn register_early_close_rejects_configs_that_make_freezing_easier() {
+        let f = early_close_fixture(&early_close_cfg(2));
+        let ResolutionSpec::Signers(cfg) = f.spec.clone() else {
+            unreachable!()
+        };
+        // The group's `threshold` is 2 and it has 2 members, so anything below
+        // 2 would let a subset halt trading that could not resolve it, 0 or 3
+        // is not a quorum of this group at all, and a window of 0 would skip the
+        // guardian's chance to object entirely.
+        for bad in [
+            early_close_cfg(0),
+            early_close_cfg(1),
+            early_close_cfg(3),
+            {
+                let mut w = early_close_cfg(2);
+                w.early_close_window = 0;
+                w
+            },
+        ] {
+            assert_eq!(
+                f.resolver
+                    .try_register_signer_early_close_spec(&f.market_id, &cfg, &bad),
+                Err(Ok(Error::InvalidConfig))
+            );
+        }
+        assert_eq!(f.resolver.get_early_close_spec(&f.market_id), None);
+    }
+
+    #[test]
+    fn early_close_entrypoints_are_closed_without_the_commitment() {
+        let f = signer_fixture();
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &f.signer_a, &1_500),
+            Err(Ok(Error::WrongMode))
+        );
+        assert_eq!(
+            f.resolver.try_finalize_early_close(&f.market_id),
+            Err(Ok(Error::WrongMode))
+        );
+        assert_eq!(
+            f.resolver
+                .try_cancel_early_close(&f.market_id, &GuardianReason::DisputeUpheld),
+            Err(Ok(Error::WrongMode))
+        );
+        assert_eq!(f.resolver.get_early_close_spec(&f.market_id), None);
+        assert_eq!(f.resolver.get_early_close_proposal(&f.market_id), None);
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 0);
+        assert_eq!(f.resolver.get_applied_early_close(&f.market_id), None);
+        // With nothing applied the effective close *is* the nominal one: the
+        // plain-signer market sees no change anywhere.
+        assert_eq!(f.resolver.get_effective_close(&f.market_id), 2_000);
+    }
+
+    #[test]
+    fn propose_early_close_needs_an_agreeing_quorum_once() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        let intruder = Address::generate(&f.env);
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &intruder, &1_400),
+            Err(Ok(Error::NotSigner))
+        );
+
+        f.env.ledger().set_timestamp(1_500);
+        f.resolver
+            .propose_early_close(&f.market_id, &f.signer_a, &1_400);
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 1);
+        assert_eq!(f.resolver.get_early_close_proposal(&f.market_id), None);
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &f.signer_a, &1_400),
+            Err(Ok(Error::AlreadyAttested)),
+            "one vote per signer per round, as in the outcome path"
+        );
+
+        // A vote for a different instant does not move the one under vote, and
+        // does not count.
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &f.signer_b, &1_450),
+            Err(Ok(Error::EventTimeMismatch))
+        );
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 1);
+
+        f.resolver
+            .propose_early_close(&f.market_id, &f.signer_b, &1_400);
+        assert_eq!(
+            f.env.events().all().filter_by_contract(&f.resolver_id),
+            [soroban_sdk::Event::to_xdr(
+                &EarlyCloseProposed {
+                    market_id: f.market_id,
+                    event_time: 1_400,
+                    proposed_at: 1_500,
+                    votes: 2,
+                },
+                &f.env,
+                &f.resolver_id
+            )]
+        );
+        assert_eq!(
+            f.resolver.get_early_close_proposal(&f.market_id),
+            Some(EarlyCloseProposal {
+                event_time: 1_400,
+                proposed_at: 1_500,
+            })
+        );
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 2);
+
+        // Reaching the threshold is a proposal, not a halt: nothing moved in
+        // market-core and the effective close is unchanged.
+        assert_eq!(f.resolver.get_applied_early_close(&f.market_id), None);
+        assert_eq!(f.resolver.get_effective_close(&f.market_id), 2_000);
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &f.signer_a, &1_400),
+            Err(Ok(Error::AlreadyEarlyClosed))
+        );
+    }
+
+    #[test]
+    fn propose_early_close_bounds_the_event_time() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        f.env.ledger().set_timestamp(1_500);
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &f.signer_a, &1_501),
+            Err(Ok(Error::EventTimeMismatch)),
+            "a halt records that an event already happened, it cannot schedule one"
+        );
+        // The boundary: "this very ledger" is a legitimate claim.
+        f.resolver
+            .propose_early_close(&f.market_id, &f.signer_a, &1_500);
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 1);
+
+        // The lower bound cannot be exercised through a fixture whose market
+        // closes at 2_000 (`now - MAX_BACKDATE_SECS` saturates to 0 well inside
+        // it), so it is pinned against the pure helper market-core mirrors.
+        let now = MAX_BACKDATE_SECS + 10_000;
+        assert!(Resolver::event_time_is_usable(now, now));
+        assert!(Resolver::event_time_is_usable(now, now - MAX_BACKDATE_SECS));
+        assert!(!Resolver::event_time_is_usable(
+            now,
+            now - MAX_BACKDATE_SECS - 1
+        ));
+        assert!(!Resolver::event_time_is_usable(now, now + 1));
+    }
+
+    #[test]
+    fn propose_early_close_is_too_late_once_trading_has_ended() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        f.env.ledger().set_timestamp(2_000);
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &f.signer_a, &1_999),
+            Err(Ok(Error::EarlyCloseTooLate)),
+            "shortening a close that already happened changes nothing"
+        );
+
+        // A resolved market is rejected for the same reason even before its
+        // nominal close: there is nothing left to halt.
+        let g = registered_early_close_fixture(&early);
+        g.env.ledger().set_timestamp(2_000);
+        g.resolver
+            .attest(&g.market_id, &g.signer_a, &AttestedOutcome::No);
+        g.resolver
+            .attest(&g.market_id, &g.signer_b, &AttestedOutcome::No);
+        g.env.ledger().set_timestamp(2_100);
+        assert_eq!(
+            g.resolver.finalize_signers(&g.market_id),
+            AttestedOutcome::No
+        );
+        assert_eq!(
+            g.resolver
+                .try_propose_early_close(&g.market_id, &g.signer_a, &2_050),
+            Err(Ok(Error::EarlyCloseTooLate))
+        );
+    }
+
+    #[test]
+    fn finalize_early_close_waits_for_the_window_then_fails_loudly_on_the_pinned_core() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        assert_eq!(
+            f.resolver.try_finalize_early_close(&f.market_id),
+            Err(Ok(Error::NoProposal))
+        );
+
+        reach_early_close_quorum(&f, 1_500, 1_400);
+        for at in [1_500, 1_500 + EC_WINDOW - 1] {
+            f.env.ledger().set_timestamp(at);
+            assert_eq!(
+                f.resolver.try_finalize_early_close(&f.market_id),
+                Err(Ok(Error::DisputeWindowOpen)),
+                "the guardian's window is the whole point of the two-step"
+            );
+        }
+
+        f.env.ledger().set_timestamp(1_500 + EC_WINDOW);
+        assert_eq!(
+            f.resolver.try_finalize_early_close(&f.market_id),
+            Err(Ok(Error::HaltRejected)),
+            "`market_core.wasm` pinned here predates `halt_trading`; the dynamic \
+             call must reject rather than silently no-op a halt the market never got"
+        );
+        // And it fails *before* writing: the proposal, the votes and the event
+        // time all survive, so the guardian can cancel or the signers retry
+        // against a refreshed core.
+        assert_eq!(f.resolver.get_applied_early_close(&f.market_id), None);
+        assert_eq!(
+            f.resolver.get_early_close_proposal(&f.market_id),
+            Some(EarlyCloseProposal {
+                event_time: 1_400,
+                proposed_at: 1_500,
+            })
+        );
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 2);
+        assert_eq!(f.resolver.get_effective_close(&f.market_id), 2_000);
+    }
+
+    #[test]
+    fn an_applied_halt_moves_the_effective_close_and_unlocks_attestation() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        f.env.ledger().set_timestamp(1_500);
+        assert_eq!(
+            f.resolver
+                .try_attest(&f.market_id, &f.signer_a, &AttestedOutcome::No),
+            Err(Ok(Error::MarketNotClosed)),
+            "before any halt, 1_500 is still inside the nominal trading window"
+        );
+
+        // The write `finalize_early_close` performs once `halt_trading` returns
+        // Ok, made directly because the pinned blob cannot return Ok here.
+        f.env.as_contract(&f.resolver_id, || {
+            Resolver::persist(&f.env, &DataKey::EarlyCloseApplied(f.market_id), &1_400u64);
+        });
+        assert_eq!(f.resolver.get_effective_close(&f.market_id), 1_400);
+        assert_eq!(
+            f.resolver.get_applied_early_close(&f.market_id),
+            Some(1_400)
+        );
+
+        // Same timestamp, now legal: signers settle the outcome as soon as the
+        // event is known instead of waiting out `close_time` (#22's goal).
+        f.resolver
+            .attest(&f.market_id, &f.signer_a, &AttestedOutcome::No);
+        f.resolver
+            .attest(&f.market_id, &f.signer_b, &AttestedOutcome::No);
+
+        // The halt is final and one-shot: no re-proposing, no re-finalising.
+        assert_eq!(
+            f.resolver
+                .try_propose_early_close(&f.market_id, &f.signer_a, &1_450),
+            Err(Ok(Error::AlreadyEarlyClosed))
+        );
+        assert_eq!(
+            f.resolver.try_finalize_early_close(&f.market_id),
+            Err(Ok(Error::NoProposal))
+        );
+        assert_eq!(
+            f.resolver
+                .try_cancel_early_close(&f.market_id, &GuardianReason::DisputeUpheld),
+            Err(Ok(Error::NoProposal))
+        );
+    }
+
+    #[test]
+    fn effective_close_is_a_clamped_minimum_and_gates_attestation() {
+        assert_eq!(Resolver::effective_close_of(2_000, None), 2_000);
+        assert_eq!(Resolver::effective_close_of(2_000, Some(1_400)), 1_400);
+        // A halt may only move the close earlier; a corrupt or later value can
+        // never extend a market's life, and the boundary is not "earlier than".
+        assert_eq!(Resolver::effective_close_of(2_000, Some(2_000)), 2_000);
+        assert_eq!(Resolver::effective_close_of(2_000, Some(3_000)), 2_000);
+
+        assert_eq!(
+            Resolver::attestation_gate(1_500, 2_000, None),
+            Err(Error::MarketNotClosed)
+        );
+        assert_eq!(Resolver::attestation_gate(2_000, 2_000, None), Ok(()));
+        assert_eq!(
+            Resolver::attestation_gate(1_400, 2_000, Some(1_400)),
+            Ok(())
+        );
+        assert_eq!(
+            Resolver::attestation_gate(1_399, 2_000, Some(1_400)),
+            Err(Error::MarketNotClosed)
+        );
+    }
+
+    #[test]
+    fn cancel_early_close_clears_the_whole_round_for_the_guardian() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        assert_eq!(
+            f.resolver
+                .try_cancel_early_close(&f.market_id, &GuardianReason::DisputeUpheld),
+            Err(Ok(Error::NoProposal))
+        );
+
+        reach_early_close_quorum(&f, 1_500, 1_400);
+        f.env.ledger().set_timestamp(1_510);
+        assert_eq!(
+            f.resolver
+                .try_cancel_early_close(&f.market_id, &GuardianReason::UnrevealedSpec),
+            Err(Ok(Error::GuardianNotAllowed)),
+            "same authority and the same reason set as `cancel_proposal`"
+        );
+
+        f.env.ledger().set_timestamp(1_500 + EC_WINDOW - 1);
+        f.resolver
+            .cancel_early_close(&f.market_id, &GuardianReason::DisputeUpheld);
+        assert_eq!(f.resolver.get_early_close_proposal(&f.market_id), None);
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 0);
+        assert_eq!(f.resolver.get_applied_early_close(&f.market_id), None);
+        assert_eq!(f.resolver.get_effective_close(&f.market_id), 2_000);
+
+        // Votes are cleared with the proposal, unlike `cancel_proposal`'s
+        // outcome counters: a stale set of votes for a rejected event time must
+        // not count towards the next round, so a fresh quorum is required.
+        f.env.ledger().set_timestamp(1_520);
+        f.resolver
+            .propose_early_close(&f.market_id, &f.signer_a, &1_510);
+        assert_eq!(f.resolver.get_early_close_votes(&f.market_id), 1);
+        assert_eq!(f.resolver.get_early_close_proposal(&f.market_id), None);
+    }
+
+    #[test]
+    fn cancel_early_close_after_the_window_is_too_late() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        reach_early_close_quorum(&f, 1_500, 1_400);
+        f.env.ledger().set_timestamp(1_500 + EC_WINDOW);
+        assert_eq!(
+            f.resolver
+                .try_cancel_early_close(&f.market_id, &GuardianReason::DisputeUpheld),
+            Err(Ok(Error::DisputeWindowClosed)),
+            "the instant `finalize_early_close` becomes callable is the instant \
+             the guardian loses its veto, exactly as in the outcome path"
+        );
+    }
+
+    #[test]
+    fn wrong_caller_cannot_cancel_early_close() {
+        let early = early_close_cfg(2);
+        let f = registered_early_close_fixture(&early);
+        reach_early_close_quorum(&f, 1_500, 1_400);
+        f.env.ledger().set_timestamp(1_510);
+
+        let intruder = Address::generate(&f.env);
+        f.env.set_auths(&[]);
+        assert!(f
+            .resolver
+            .mock_auths(&[MockAuth {
+                address: &intruder,
+                invoke: &MockAuthInvoke {
+                    contract: &f.resolver_id,
+                    fn_name: "cancel_early_close",
+                    args: (f.market_id, GuardianReason::DisputeUpheld).into_val(&f.env),
+                    sub_invokes: &[],
+                }
+            }])
+            .try_cancel_early_close(&f.market_id, &GuardianReason::DisputeUpheld)
+            .is_err());
+
+        f.resolver
+            .mock_auths(&[MockAuth {
+                address: &f.admin,
+                invoke: &MockAuthInvoke {
+                    contract: &f.resolver_id,
+                    fn_name: "cancel_early_close",
+                    args: (f.market_id, GuardianReason::DisputeUpheld).into_val(&f.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .cancel_early_close(&f.market_id, &GuardianReason::DisputeUpheld);
+        assert_eq!(f.resolver.get_early_close_proposal(&f.market_id), None);
+    }
+
+    #[test]
+    fn void_if_late_is_registerable_and_deliberately_not_yet_enforced() {
+        let mut early = early_close_cfg(2);
+        early.late_trade_policy = LateTradePolicy::VoidIfLate;
+        let f = registered_early_close_fixture(&early);
+        assert_eq!(f.resolver.get_early_close_spec(&f.market_id), Some(early));
+        // The commitment is honest, the behaviour is not: nothing acts on the
+        // flag yet, so the halt path is byte-identical to the default policy.
+        reach_early_close_quorum(&f, 1_500, 1_400);
+        assert_eq!(
+            f.resolver.get_early_close_proposal(&f.market_id),
+            Some(EarlyCloseProposal {
+                event_time: 1_400,
+                proposed_at: 1_500,
+            })
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #133: deployable SEP-40 test-oracle integration tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn oracle_asset_xdr_matches_test_oracle_asset() {
+        let env = Env::default();
+        let sym = Symbol::new(&env, "XLM");
+        let addr = Address::generate(&env);
+
+        assert_eq!(
+            OracleAsset::Other(sym.clone()).to_xdr(&env),
+            ::test_oracle::Asset::Other(sym).to_xdr(&env),
+        );
+        assert_eq!(
+            OracleAsset::Stellar(addr.clone()).to_xdr(&env),
+            ::test_oracle::Asset::Stellar(addr).to_xdr(&env),
+        );
+    }
+
+    #[test]
+    fn price_mode_resolves_with_sep40_test_oracle() {
+        // Off-boundary close_time (2_150) with resolution = 300 => slot = 2_100,
+        // staleness delta = 50 <= max_staleness (300).
+        let f = fixture_at(2_150, |env, _, _, _| {
+            let oracle_admin = Address::generate(env);
+            let base = ::test_oracle::Asset::Other(Symbol::new(env, "USD"));
+            let oracle_id = env.register(
+                ::test_oracle::TestOracle,
+                (oracle_admin, base, 14u32, 300u32, 86_400u64),
+            );
+            let oracle = ::test_oracle::TestOracleClient::new(env, &oracle_id);
+            oracle.add_asset(&::test_oracle::Asset::Other(Symbol::new(env, "XLM")));
+            ResolutionSpec::Price(PriceConfig {
+                reflector: oracle_id,
+                asset: OracleAsset::Other(Symbol::new(env, "XLM")),
+                threshold: 2_000,
+                direction: PriceDirection::Above,
+                max_staleness: 300,
+            })
+        });
+        let ResolutionSpec::Price(cfg) = f.spec.clone() else {
+            unreachable!()
+        };
+        f.resolver.register_price_spec(&f.market_id, &cfg);
+
+        // Advance past close_time so both test-oracle's FutureTimestamp check
+        // and resolver's MarketNotClosed check pass.
+        f.env.ledger().set_timestamp(2_200);
+        let oracle = ::test_oracle::TestOracleClient::new(&f.env, &cfg.reflector);
+        oracle.set_price(
+            &::test_oracle::Asset::Other(Symbol::new(&f.env, "XLM")),
+            &2_500,
+            &2_100,
+        );
+
+        let outcome = f.resolver.resolve_price(&f.market_id);
+        assert_eq!(outcome, Outcome::Yes);
+        assert_eq!(
+            f.market_core.get_market(&f.market_id).status,
+            market_core::MarketStatus::Resolved(market_core::Outcome::Yes),
+        );
+    }
+
+    #[test]
+    fn price_mode_stale_when_staleness_below_resolution() {
+        // Off-boundary close_time (2_250) with resolution = 300 => aligned slot
+        // is 2_100 (delta = 150s), which exceeds max_staleness = 60s.
+        let f = fixture_at(2_250, |env, _, _, _| {
+            let oracle_admin = Address::generate(env);
+            let base = ::test_oracle::Asset::Other(Symbol::new(env, "USD"));
+            let oracle_id = env.register(
+                ::test_oracle::TestOracle,
+                (oracle_admin, base, 14u32, 300u32, 86_400u64),
+            );
+            let oracle = ::test_oracle::TestOracleClient::new(env, &oracle_id);
+            oracle.add_asset(&::test_oracle::Asset::Other(Symbol::new(env, "XLM")));
+            ResolutionSpec::Price(PriceConfig {
+                reflector: oracle_id,
+                asset: OracleAsset::Other(Symbol::new(env, "XLM")),
+                threshold: 2_000,
+                direction: PriceDirection::Above,
+                max_staleness: 60,
+            })
+        });
+        let ResolutionSpec::Price(cfg) = f.spec.clone() else {
+            unreachable!()
+        };
+        f.resolver.register_price_spec(&f.market_id, &cfg);
+
+        f.env.ledger().set_timestamp(2_300);
+        let oracle = ::test_oracle::TestOracleClient::new(&f.env, &cfg.reflector);
+        oracle.set_price(
+            &::test_oracle::Asset::Other(Symbol::new(&f.env, "XLM")),
+            &2_500,
+            &2_100,
+        );
+
+        let err = f.resolver.try_resolve_price(&f.market_id).unwrap_err();
+        assert_eq!(err.unwrap(), Error::StalePrice);
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #137: Adversarial hostile SEP-40 oracle suite
+    // -----------------------------------------------------------------------
+
+    mod adversarial {
+        use super::*;
+        use adversarial_mocks::harness::{deploy_oracle, OracleKind};
+        use adversarial_mocks::{BudgetBurnerOracleClient, ExtremeOracleClient};
+
+        fn setup_oracle_fixture(kind: OracleKind) -> (Fixture, Address) {
+            let f = fixture_at(2_100, |env, _, _, _| {
+                let oracle_id = deploy_oracle(env, kind);
+                ResolutionSpec::Price(PriceConfig {
+                    reflector: oracle_id,
+                    asset: OracleAsset::Other(Symbol::new(env, "XLM")),
+                    threshold: 2_000,
+                    direction: PriceDirection::Above,
+                    max_staleness: 300,
+                })
+            });
+            let ResolutionSpec::Price(cfg) = f.spec.clone() else {
+                unreachable!()
+            };
+            f.resolver.register_price_spec(&f.market_id, &cfg);
+            f.env.ledger().set_timestamp(2_200);
+            let oracle_id = cfg.reflector.clone();
+            (f, oracle_id)
+        }
+
+        #[test]
+        fn adversarial_resolve_price_rejects_zero_and_negative_price() {
+            for bad_price in [0_i128, -1_i128, i128::MIN] {
+                let (f, oracle_id) = setup_oracle_fixture(OracleKind::Extreme);
+                ExtremeOracleClient::new(&f.env, &oracle_id).set_price(&bad_price);
+                let state_before = f.resolver.state(&f.market_id);
+                let err = f.resolver.try_resolve_price(&f.market_id).unwrap_err();
+                assert_eq!(err.unwrap(), Error::InvalidPrice);
+                assert_eq!(f.resolver.state(&f.market_id), state_before);
+                assert_eq!(state_before, ResolutionState::Unconfigured);
+            }
+        }
+
+        #[test]
+        fn adversarial_resolve_price_extreme_positive_price_tolerated() {
+            let (f, oracle_id) = setup_oracle_fixture(OracleKind::Extreme);
+            ExtremeOracleClient::new(&f.env, &oracle_id).set_price(&i128::MAX);
+            let outcome = f.resolver.resolve_price(&f.market_id);
+            assert_eq!(outcome, Outcome::Yes);
+        }
+
+        #[test]
+        fn adversarial_future_dated_price_is_stale() {
+            let (f, _) = setup_oracle_fixture(OracleKind::Future);
+            let state_before = f.resolver.state(&f.market_id);
+            let err = f.resolver.try_resolve_price(&f.market_id).unwrap_err();
+            assert_eq!(err.unwrap(), Error::StalePrice);
+            assert_eq!(f.resolver.state(&f.market_id), state_before);
+        }
+
+        #[test]
+        fn adversarial_none_oracle_fails_safely() {
+            let (f, _) = setup_oracle_fixture(OracleKind::None);
+            let state_before = f.resolver.state(&f.market_id);
+            let err = f.resolver.try_resolve_price(&f.market_id).unwrap_err();
+            assert_eq!(err.unwrap(), Error::StalePrice);
+            assert_eq!(f.resolver.state(&f.market_id), state_before);
+        }
+
+        #[test]
+        fn adversarial_resolve_price_with_panic_oracle_keeps_state_unconfigured() {
+            let (f, _) = setup_oracle_fixture(OracleKind::Panic);
+            let state_before = f.resolver.state(&f.market_id);
+            let err = f.resolver.try_resolve_price(&f.market_id).unwrap_err();
+            assert_eq!(err.unwrap(), Error::PriceUnavailable);
+            assert_eq!(f.resolver.state(&f.market_id), state_before);
+            assert_eq!(state_before, ResolutionState::Unconfigured);
+        }
+
+        #[test]
+        fn adversarial_budget_burner_oracle_reverts_cleanly() {
+            let (f, oracle_id) = setup_oracle_fixture(OracleKind::BudgetBurner);
+            BudgetBurnerOracleClient::new(&f.env, &oracle_id).set_iterations(&50_000);
+            let state_before = f.resolver.state(&f.market_id);
+            f.env.cost_estimate().budget().reset_default();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f.resolver.try_resolve_price(&f.market_id)
+            }));
+            f.env.cost_estimate().budget().reset_unlimited();
+            assert_eq!(f.resolver.state(&f.market_id), state_before);
+        }
+
+        #[test]
+        fn adversarial_wrong_shape_oracle_fails_safely() {
+            let (f, _) = setup_oracle_fixture(OracleKind::WrongShape);
+            let state_before = f.resolver.state(&f.market_id);
+            let err = f.resolver.try_resolve_price(&f.market_id).unwrap_err();
+            assert_eq!(err.unwrap(), Error::PriceUnavailable);
+            assert_eq!(f.resolver.state(&f.market_id), state_before);
+        }
+
+        #[test]
+        fn adversarial_guardian_void_succeeds_after_oracle_failure() {
+            for kind in [
+                OracleKind::Extreme,
+                OracleKind::Future,
+                OracleKind::None,
+                OracleKind::Panic,
+                OracleKind::WrongShape,
+            ] {
+                let (f, oracle_id) = setup_oracle_fixture(kind);
+                if kind == OracleKind::Extreme {
+                    ExtremeOracleClient::new(&f.env, &oracle_id).set_price(&0);
+                }
+                assert!(f.resolver.try_resolve_price(&f.market_id).is_err());
+                // Advance past close_time + ORACLE_GRACE_SECS so guardian escape hatch opens.
+                f.env.ledger().set_timestamp(2_100 + ORACLE_GRACE_SECS + 1);
+                f.resolver
+                    .guardian_void_market(&f.market_id, &GuardianReason::OracleUnavailable);
+                assert_eq!(
+                    f.market_core.get_market(&f.market_id).status,
+                    market_core::MarketStatus::Void,
+                );
+                assert_eq!(f.resolver.state(&f.market_id), ResolutionState::Finalized);
+            }
+        }
+    }
 }

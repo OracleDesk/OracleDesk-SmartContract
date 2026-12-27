@@ -7,11 +7,11 @@
  * `agent_buy_v2` (intent recorded first, "done" after) and publish the
  * trace through the pending-trace queue.
  */
-import { BPS } from "../../core/fpmm.js";
 import { deltaBps, type Inventory } from "../../core/inventory.js";
-import { decideTrade, decideTradeSized, type FairValueResult, type MarketState } from "../../core/strategy.js";
+import { decide, finalize } from "../../core/trade-plan.js";
+import type { FairValueResult, MarketState } from "../../core/strategy.js";
 import type { CapsView, Holdings, SizingParams } from "../../core/sizing.js";
-import { buildTrace, buildTraceV2, decisionHashBuy, type FairValueEstimate, type TraceStore } from "../../core/trace.js";
+import { buildTrace, buildRuntimeTrace, decisionHashBuy, type FairValueEstimate, type TraceStore } from "../../core/trace.js";
 import {
   isDueDiligenceApproved,
   rejectChangedState,
@@ -21,7 +21,7 @@ import {
 import type { StellarAdapter } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
 import { openingsAllowed } from "./mode.js";
-import { recordPendingTrace } from "./traces.js";
+import { recordPendingTrace, traceKey } from "./traces.js";
 import { publishChain, type TraceChainConfig } from "./trace-chain.js";
 import type { ExitParams, ExitSizingParams } from "../../core/exit.js";
 import { exitPass, inExitCooldown, recordBuyFill } from "./trader-exit.js";
@@ -116,6 +116,34 @@ export async function fixtureCandidates(nowSecs: number): Promise<TraderCandidat
   return [{ market: { marketId: 0, question: "demo", yesBps: 4000, closeTime: nowSecs + 3600 }, fairValueBps: 6000 }];
 }
 
+const REBALANCE = "trader.rebalance";
+
+/**
+ * #366: throttle the keeper call to `rebalanceIntervalMs` and only submit it
+ * when the chain needs it — `QueueReserved > 0`, or idle capital below about
+ * a fifth of the vault while some capital sits in Blend. Errors are logged
+ * and swallowed: the keeper is permissionless and retried on the next due
+ * tick, and a drawdown pause still permits the sells and recalls it performs.
+ */
+async function maybeRebalanceYield(deps: TraderDeps, ctx: TaskContext): Promise<void> {
+  const interval = deps.rebalanceIntervalMs ?? 0;
+  const adapter = deps.adapter;
+  if (interval <= 0 || !adapter.rebalanceYield || !adapter.treasuryCapital) return;
+  const last = ctx.state.get<number>(REBALANCE, "last") ?? 0;
+  if (ctx.now() - last < interval) return;
+  ctx.state.set(REBALANCE, "last", ctx.now());
+  try {
+    const capital = await adapter.treasuryCapital();
+    const nav = capital.liquid + capital.yieldPrincipal;
+    const lowIdle = capital.yieldPrincipal > 0n && capital.liquid * 5n < nav;
+    if (capital.queueReserved <= 0n && !lowIdle) return;
+    const result = await ctx.submit(() => adapter.rebalanceYield!(8), "treasury:rebalance_yield");
+    ctx.log.info("TRADER_REBALANCE", { outcome: result.dryRun ? "dry-run" : "submitted" });
+  } catch (err) {
+    ctx.log.warn("TRADER_REBALANCE_FAILED", { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
   if (live) await publishChain(ctx, deps.adapter, deps.traceChain);
@@ -173,45 +201,44 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
             setsMinted: c.setsMinted ?? 0n,
           }
         : undefined;
-      const sized = pool && c.holdings && c.caps && deps.sizingParams
-        ? decideTradeSized(
-            market,
-            pool,
-            c.holdings,
-            c.caps,
-            {
-              fairYesBps: BigInt(fairValueBps),
-              uncertaintyBps: c.uncertaintyBps !== undefined ? BigInt(c.uncertaintyBps) : (deps.uncertaintyBps ?? 0n),
-            },
-            deps.sizingParams,
-            deps.minEdgeBps,
-          )
-        : undefined;
-      const decision = sized ?? decideTrade(market, fairValueBps, {
-        minEdgeBps: deps.minEdgeBps,
-        tradeSizeStroops: deps.tradeSizeStroops,
-      });
+      const decided = decide(
+        {
+          market,
+          fairValueBps,
+          uncertaintyBps: c.uncertaintyBps !== undefined ? BigInt(c.uncertaintyBps) : undefined,
+          pool,
+          holdings: c.holdings,
+          caps: c.caps,
+        },
+        {
+          minEdgeBps: deps.minEdgeBps,
+          tradeSizeStroops: deps.tradeSizeStroops,
+          slippageBps: deps.slippageBps,
+          sizingParams: deps.sizingParams,
+          uncertaintyBps: deps.uncertaintyBps,
+        },
+      );
+      const decision = decided.decision;
       ctx.log.info("TRADER_DECISION", { market: market.marketId, action: decision.action, reasoning: decision.reasoning });
       if (decision.action === "skip") return;
 
       const outcome = { tag: decision.outcome!, values: undefined as void };
       const collateralIn = decision.collateralInStroops!;
       const quoted = await deps.adapter.quoteBuy({ market_id: BigInt(market.marketId), outcome, collateral_in: collateralIn });
-      const minSharesOut = sized?.sizedBuy?.minSharesOut
-        ?? (quoted * (BPS - deps.slippageBps)) / BPS;
-      const limitPriceBps = sized?.sizing
-        ? Number(sized.sizing.inputs.targetBps)
-        : decision.outcome === "Yes" ? fairValueBps : Number(BPS) - fairValueBps;
+      const plan = finalize(decided, quoted);
+      if (plan.action !== "buy") return;
+      const minSharesOut = plan.minSharesOut;
+      const limitPriceBps = plan.limitPriceBps;
       const deadline = BigInt(deps.nowSecs() + deps.deadlineSecs);
       ctx.log.info("TRADER_QUOTE", { quoted, minSharesOut, limitPriceBps, deadline });
       if (deps.riskCheck && live) {
         const risk = await deps.riskCheck({
           marketId: BigInt(market.marketId),
-          amount: collateralIn,
-          priceBeforeBps: BigInt(limitPriceBps),
-          priceAfterBps: BigInt(limitPriceBps),
-          quotedShares: quoted,
-          minSharesOut,
+          amount: plan.risk.amount,
+          priceBeforeBps: plan.risk.priceBeforeBps,
+          priceAfterBps: plan.risk.priceAfterBps,
+          quotedShares: plan.risk.quotedShares,
+          minSharesOut: plan.risk.minSharesOut,
         });
         if (risk.unverifiable.length > 0) ctx.log.warn("TRADER_RISK_UNVERIFIABLE", { market: market.marketId, reasons: risk.unverifiable });
         if (risk.violations.length > 0) {
@@ -231,18 +258,31 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
             outcome: decision.outcome!,
             collateralIn,
             minSharesOut,
-            extensions: { decision, sizing: sized?.sizing, dueDiligence: verdict, limitPriceBps },
+            extensions: { decision, sizing: decision.sizing, dueDiligence: verdict, limitPriceBps },
           })
         : undefined;
-      const built = v2 ?? buildTrace({
-        agent: "trader",
-        marketId: market.marketId,
-        action: approved ? "buy" : "skip",
-        reasoning: approved
-          ? decision.reasoning
-          : `trade rejected by due diligence: ${verdict.reasons.map((reason) => reason.code).join(", ")}`,
-        inputs: { market, fairValueBps, ...(c.fairValue ? { fairValue: c.fairValue } : {}), decision, sizing: sized?.sizing, dueDiligence: verdict },
-      });
+      if (deps.traceChain?.manifest && approved && !v2) {
+        throw new Error("manifest v3 requires complete v2 trade context; refusing an unbound live trade trace");
+      }
+      const fallbackReasoning = approved
+        ? decision.reasoning
+        : `trade rejected by due diligence: ${verdict.reasons.map((reason) => reason.code).join(", ")}`;
+      const fallbackInputs = { market, fairValueBps, ...(c.fairValue ? { fairValue: c.fairValue } : {}), decision, sizing: decision.sizing, dueDiligence: verdict };
+      const built = v2 ?? (deps.traceChain?.manifest
+        ? buildRuntimeTrace({
+            agent: "trader",
+            marketId: String(market.marketId),
+            action: "skip",
+            reasoning: fallbackReasoning,
+            inputs: fallbackInputs,
+          }, deps.traceChain.manifest)
+        : buildTrace({
+            agent: "trader",
+            marketId: market.marketId,
+            action: approved ? "buy" : "skip",
+            reasoning: fallbackReasoning,
+            inputs: fallbackInputs,
+          }));
       const { cid } = await deps.traceStore.put(built.hash, built.json);
       ctx.log.info("TRADER_TRACE", { trace: built.hash, cid });
 
@@ -281,8 +321,12 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
           cid,
           decisionHash,
         });
-        await publishChain(ctx, deps.adapter, deps.traceChain);
-        traceId = ctx.state.get<{ traceId?: bigint }>("traces", `${BigInt(market.marketId)}:buy:${built.hash}`)?.traceId;
+        // #482: publish just this decision trace — an unrelated stuck trace
+        // must not stop the trade, but trace-before-trade stays strict for
+        // the trade at hand.
+        const ownKey = traceKey({ marketId: BigInt(market.marketId), action: "buy", traceHash: built.hash });
+        await publishChain(ctx, deps.adapter, deps.traceChain, { only: ownKey });
+        traceId = ctx.state.get<{ traceId?: bigint }>("traces", ownKey)?.traceId;
         if (traceId === undefined) throw new Error("trace was not published before trade");
       }
       const submission = await ctx.submit(async () => {
@@ -316,15 +360,15 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
               })
             : await deps.adapter.agentBuyV2(args),
         };
-      }, `buy:${key}`);
+      }, `buy:${key}`, { priority: "trade", deadlineMs: Number(deadline) * 1000 });
       if (submission.kind === "rejected") {
-        const rejectedTrace = buildTrace({
+        const rejectedTrace = buildRuntimeTrace({
           agent: "trader",
           marketId: market.marketId,
           action: "skip",
           reasoning: `trade rejected by final due-diligence recheck: ${submission.verdict.reasons.map((reason) => reason.code).join(", ")}`,
           inputs: { market, fairValueBps, decision, dueDiligence: submission.verdict },
-        });
+        }, deps.traceChain?.manifest);
         const rejectedTraceStore = await deps.traceStore.put(rejectedTrace.hash, rejectedTrace.json);
         ctx.log.warn("TRADER_DUE_DILIGENCE_REJECTED", { market: market.marketId, verdict: submission.verdict });
         if (live) {
@@ -390,7 +434,7 @@ export function buyTraceV2(
         ...(c.fairValue.model ? { model: c.fairValue.model } : {}),
       }
     : { bps: c.fairValueBps, source: "static", observedAt: c.ledgerCloseTime };
-  return buildTraceV2({
+  return buildRuntimeTrace({
     agent: "trader",
     marketId: String(m.marketId),
     action: "buy",
@@ -412,5 +456,5 @@ export function buyTraceV2(
       contracts: deps.contracts,
       extensions: order.extensions,
     },
-  });
+  }, deps.traceChain?.manifest);
 }

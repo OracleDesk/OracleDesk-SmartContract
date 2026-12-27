@@ -10,7 +10,7 @@
  * trace, tracked as pending until it lands so a later tick retries it.
  */
 import { createHash } from "node:crypto";
-import { buildTrace, type TraceStore } from "../../core/trace.js";
+import { buildRuntimeTrace, type TraceStore } from "../../core/trace.js";
 import { decideMarketProposal, type MarketSignal, type SignalSource } from "../../core/strategy.js";
 import {
   isDueDiligenceApproved,
@@ -84,25 +84,25 @@ export async function makerTick(deps: MakerDeps, ctx: TaskContext): Promise<void
       ? await deps.validateProposal(signal, decision.question!)
       : unavailableDueDiligence(id);
     if (!isDueDiligenceApproved(verdict, id, ctx.now())) {
-      const rejected = buildTrace({
+      const rejected = buildRuntimeTrace({
         agent: "market-maker",
         marketId: null,
         action: "skip",
         reasoning: `market proposal rejected by due diligence: ${verdict.reasons.map((reason) => reason.code).join(", ")}`,
         inputs: { signal, decision, dueDiligence: verdict },
-      });
+      }, deps.traceChain?.manifest);
       await deps.traceStore.put(rejected.hash, rejected.json);
       ctx.log.warn("MAKER_DUE_DILIGENCE_REJECTED", { signal: id, verdict, trace: rejected.hash });
       continue;
     }
 
-    const built = buildTrace({
+    const built = buildRuntimeTrace({
       agent: "market-maker",
       marketId: null,
       action: "propose_market",
       reasoning: decision.reasoning,
       inputs: { signal, decision, dueDiligence: verdict },
-    });
+    }, deps.traceChain?.manifest);
     const { cid } = await deps.traceStore.put(built.hash, built.json);
     ctx.log.info("MAKER_TRACE", { trace: built.hash, cid });
 
@@ -141,13 +141,13 @@ export async function makerTick(deps: MakerDeps, ctx: TaskContext): Promise<void
         };
       }, `create:${questionHashHex}`);
       if (submission.kind === "rejected") {
-        const rejected = buildTrace({
+        const rejected = buildRuntimeTrace({
           agent: "market-maker",
           marketId: null,
           action: "skip",
           reasoning: `market proposal rejected by final due-diligence recheck: ${submission.verdict.reasons.map((reason) => reason.code).join(", ")}`,
           inputs: { signal, decision, dueDiligence: submission.verdict },
-        });
+        }, deps.traceChain?.manifest);
         await deps.traceStore.put(rejected.hash, rejected.json);
         ctx.log.warn("MAKER_DUE_DILIGENCE_REJECTED", { signal: id, verdict: submission.verdict, trace: rejected.hash });
         continue;

@@ -1,17 +1,22 @@
 /**
  * Supervised agent runtime: runs interval tasks inside one process with no
- * per-task overlap, one global submission mutex, crash-loop backoff, a
+ * per-task overlap, a per-source-account submission scheduler (#479),
+ * crash-loop backoff, a
  * process-level circuit breaker, a single-instance lease and a graceful
  * shutdown that never abandons a transaction between "sent" and "recorded".
  * See docs/agent-runtime.md.
  */
-import { AsyncMutex, MarketLocks } from "./locks.js";
+import { MarketLocks } from "./locks.js";
+import { DeadlineMissedError, SubmissionScheduler, type SubmitOptions } from "./scheduler.js";
+import { submitScope } from "./submit-context.js";
 import { FenceLostError, type Fence, type FencedLease, type Lease } from "./lease.js";
 import { jsonLogger, type Logger } from "./log.js";
 import type { StateStore } from "./state.js";
 import { EXIT_KILLED } from "./config.js";
 import { KilledError, type KillReason, type KillSwitch } from "./kill-switch.js";
 import { classifySorobanError } from "../stellar/errors.js";
+import type { ChannelLease, ChannelPool } from "../stellar/channels.js";
+import { NotSubmittedError } from "../stellar/adapter.js";
 
 export interface TaskContext {
   /** Aborted when shutdown or the kill switch trips. Honour it between steps, never mid-submit. */
@@ -21,12 +26,20 @@ export interface TaskContext {
   state: StateStore;
   locks: MarketLocks;
   /**
-   * Runs `fn` (one adapter submission) under the global FIFO mutex, so the
-   * shared source account never has two transactions in flight. Refuses to
-   * *start* once shutdown began; once `fn` is running it is never aborted.
-   * State is flushed after every submission.
+   * Runs `fn` (one adapter submission) under the per-source-account
+   * scheduler (#479): submissions on the same source account serialize,
+   * different accounts run concurrently, and queued work is ordered by
+   * priority then deadline. `opts.source` selects the lane (default: the
+   * task's `sourceAccount`, else "default" — preserving the old global
+   * serialization for tasks that do not name one). Refuses to *start* once
+   * shutdown began; once `fn` is running it is never aborted. State is
+   * flushed after every submission.
    */
-  submit: <T>(fn: (lease?: import("../stellar/channels.js").ChannelLease) => Promise<T>, intent?: string) => Promise<T>;
+  submit: <T>(
+    fn: (lease?: import("../stellar/channels.js").ChannelLease) => Promise<T>,
+    intent?: string,
+    opts?: SubmitOptions,
+  ) => Promise<T>;
   log: Logger;
   now: () => number;
   fence?: Fence;
@@ -38,6 +51,8 @@ export interface Task {
   jitterMs?: number;
   /** All tasks of one runtime must share a mode (mixed modes are rejected). */
   mode?: "dry-run" | "live";
+  /** Source-account lane for `ctx.submit` (#479); defaults to "default". */
+  sourceAccount?: string;
   run(ctx: TaskContext): Promise<void>;
 }
 
@@ -63,6 +78,10 @@ export interface RuntimeOptions {
   random?: () => number;
   timers?: Timers;
   killSwitch?: KillSwitch;
+  /** #546: when configured, submit acquires a channel lease instead of using the agent account. */
+  channels?: ChannelPool;
+  /** Runs once after the runtime lease is acquired and before task loops. */
+  onStart?: () => Promise<void>;
 }
 
 export class AbortedError extends Error {
@@ -100,7 +119,7 @@ export class Runtime {
   private readonly killController = new AbortController();
   private readonly leaseController = new AbortController();
   private readonly signal: AbortSignal;
-  private readonly mutex = new AsyncMutex();
+  private readonly scheduler = new SubmissionScheduler(() => this.now());
   private readonly locks: MarketLocks;
   private readonly log: Logger;
   private readonly now: () => number;
@@ -167,7 +186,12 @@ export class Runtime {
       kill: (reason) => this.killLocally(reason),
       state: this.o.state,
       locks: this.locks,
-      submit: (fn, intent) => this.submit(fn, intent ?? task.name, fence),
+      submit: (fn, intent, opts) =>
+        this.submit(fn, intent ?? task.name, fence, {
+          ...opts,
+          source: opts?.source ?? task.sourceAccount ?? "default",
+          task: task.name,
+        } as SubmitOptions & { task: string }),
       log: {
         info: (e, f) => this.log.info(e, { task: task.name, ...f }),
         warn: (e, f) => this.log.warn(e, { task: task.name, ...f }),
@@ -195,9 +219,19 @@ export class Runtime {
     );
   }
 
-  private async submit<T>(fn: () => Promise<T>, intent: string, fence?: Fence): Promise<T> {
+  private async submit<T>(
+    fn: (lease?: ChannelLease) => Promise<T>,
+    intent: string,
+    fence?: Fence,
+    opts?: SubmitOptions & { task?: string },
+  ): Promise<T> {
     await this.assertAlive();
-    return this.mutex.run(async () => {
+    const source = opts?.source ?? "default";
+    if (this.scheduler.queued(source) > 0) {
+      this.log.info("SUBMIT_QUEUED", { intent, source, queued: this.scheduler.queued(source) });
+    }
+    const waitedStart = this.now();
+    return this.scheduler.run(source, intent, opts ?? {}, async () => {
       // Queued behind another submission when shutdown began: not yet sent, so drop it.
       await this.assertAlive();
       if (fence) {
@@ -208,11 +242,32 @@ export class Runtime {
       const id = this.nextIntent++;
       this.inFlight++;
       this.pending.set(id, intent);
+      let lease: ChannelLease | undefined;
+      if (this.o.channels) {
+        lease = await this.o.channels.acquire(intent, this.signal);
+      }
       try {
-        return await fn(undefined);
+        return await submitScope.run(
+          { intent, source, task: opts?.task ?? intent, actionClass: opts?.actionClass },
+          () => fn(lease),
+        );
+      } catch (err) {
+        if (lease) {
+          // NotSubmittedError or AbortedError means the tx was never sent.
+          const outcome: "unused" | "unknown" = err instanceof NotSubmittedError ? "unused" : "unknown";
+          lease.release(outcome);
+          lease = undefined;
+        }
+        throw err;
       } finally {
+        if (lease) {
+          // fn returned normally: determine outcome from classifySorobanError if available,
+          // otherwise treat as applied (tx was submitted and presumably landed).
+          lease.release("applied");
+        }
         this.inFlight--;
         this.pending.delete(id);
+        this.log.info("SUBMIT_DONE", { intent, source, waitedMs: this.now() - waitedStart });
         await this.o.state.flush().catch((err) => this.log.error("STATE_FLUSH_FAILED", { err }));
       }
     });
@@ -254,6 +309,12 @@ export class Runtime {
       }
       if (err instanceof AbortedError) {
         this.log.info("TASK_ABORTED", { task: task.name });
+        return true;
+      }
+      if (err instanceof DeadlineMissedError) {
+        // Queued work that missed its deadline is skipped, not a failure:
+        // it must not count towards the circuit breaker (#479).
+        this.log.info("SUBMIT_DEADLINE_MISSED", { task: task.name, err });
         return true;
       }
       const n = (this.consecutive.get(task.name) ?? 0) + 1;
@@ -302,6 +363,7 @@ export class Runtime {
       if (reason) return;
     }
     await this.o.lease.acquire();
+    if (this.o.onStart) await this.o.onStart();
     this.log.info("RUNTIME_START", { tasks: this.o.tasks.map((t) => t.name) });
     for (const task of this.o.tasks) this.loops.set(task.name, this.loop(task));
     await this.finished;
@@ -314,6 +376,7 @@ export class Runtime {
       if (reason) return;
     }
     await this.o.lease.acquire();
+    if (this.o.onStart) await this.o.onStart();
     let firstError: unknown;
     try {
       for (const task of this.o.tasks) {
@@ -350,6 +413,7 @@ export class Runtime {
     this.stopping = (async () => {
       this.log.info("RUNTIME_STOPPING", { reason, inFlight: this.inFlight });
       this.controller.abort();
+      this.scheduler.drain(new AbortedError());
       for (const s of this.sleeps) {
         this.timers.clearTimeout(s.handle);
         s.resolve();

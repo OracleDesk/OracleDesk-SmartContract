@@ -4,11 +4,17 @@
 
 Accepted.
 
+Amended by #489: epoch-priced entry and exit is implemented
+(`request_deposit`/`request_redeem`, snapshot settlement, cancellation and the
+`EpochPricing` switch — see "Epoch-priced entry and exit" below). Bounded
+entry/exit fees remain future work.
+
 ## Context
 
 `Treasury::deposit(from, amount)` used to accept collateral from anyone and
 record nothing: no shares, no receipt, no way back out. Only the admin could
-move funds out, through `withdraw(to, amount)`. A deposit from anyone other
+move funds out, through `withdraw(to, amount)` (removed in #500, see "Delayed
+admin ops" below). A deposit from anyone other
 than the operator was a donation to the admin key, so outside funders could
 not back an agent and share in its results.
 
@@ -31,6 +37,7 @@ nav = idle
                     + min(reserve_yes, reserve_no) if LP role    unclaimed LP
         final market: settle_value(position) + settle_value(LP reserves)
     - queue_reserved
+    - pending_deposit_total
 ```
 
 - `idle` is the treasury's collateral balance.
@@ -42,6 +49,10 @@ nav = idle
   (`Yes → yes`, `No → no`, `Void → (yes + no) / 2`).
 - `queue_reserved` is collateral already owed to burned shares (see
   "Withdrawals"). Subtracting it stops that collateral being counted twice.
+- `pending_deposit_total` is collateral escrowed by `request_deposit` that
+  has not minted shares yet (#489). It sits in `idle`, but belongs to nobody
+  until it settles; without the subtraction it would inflate NAV for every
+  other holder (and could be used to price others' redeems worse).
 
 The directional part of a position (`|yes - no|`) is valued at **zero**. Spot
 and TWAP valuations were rejected: spot can be manipulated within a single
@@ -78,8 +89,10 @@ Once marks are migrated, `compute_nav` reads only `idle`, `NavHoldings` and
 `MarkRecord` whose `contribution` is the same floor the legacy walk computed.
 Treasury-originated position changes update that record in `save_net`; LP floors
 change with other users' trades, so `refresh_mark` recomputes them in bounded
-batches. `deposit` and `request_withdraw` refuse LP marks older than
-`max_mark_age_ledgers`. Batch settlement paths (`redeem_many` and
+batches. `deposit`, `request_withdraw` and (since #489) `close_epoch` refuse
+LP marks older than `max_mark_age_ledgers`, so a stale mark can neither price
+a spot entry/exit nor snapshot a whole epoch batch. Batch settlement paths
+(`redeem_many` and
 `claim_pool_remainders`) now refresh marks and update net accounting for every
 reported item, so they cannot silently drift NAV.
 
@@ -254,7 +267,9 @@ The treasury now stores each *reason* it is not running normally on its own
 (`ModeState`), and derives one effective `Mode` with the priority
 `Emergency > Paused > AgentsHalted > Unwinding > Normal` (`Unwinding`, from
 #150, is the admin's orderly wind-down: `set_mode(Unwinding)`; it is a reason like
-the others, cleared by `set_mode(Normal)`):
+the others, cleared by `set_mode(Normal)`. As of #501 no entrypoint sets it yet:
+`unwinding_at` stays `None` and the `Unwinding` column is unreachable until #150
+lands):
 
 | Reason | Set by | Cleared by | Auth |
 |---|---|---|---|
@@ -278,17 +293,24 @@ an emergency returns `NotPaused` when running normally.
 
 | Op (entrypoints) | Normal | AgentsHalted | Paused | Emergency | Unwinding |
 |---|---|---|---|---|---|
-| `Deposit` (`deposit`, `deposit_token`) | yes | no | no | no | yes |
-| `RequestWithdraw` (`request_withdraw`) | yes | yes | yes | no | yes |
-| `ClaimWithdraw` (`claim_withdraw`) | yes | yes | yes | yes | yes |
+| `Deposit` (`deposit`, `request_deposit`) | yes | no | no | no | yes |
+| `RequestWithdraw` (`request_withdraw`, `cancel_withdraw`, `request_redeem`) | yes | yes | yes | no | yes |
+| `ClaimWithdraw` (`claim_withdraw`, `settle_deposit`, `settle_redeem`) | yes | yes | yes | yes | yes |
 | `EmergencyWithdraw` (`emergency_withdraw`) | no | no | no | yes | no |
-| `AgentOpen` (`agent_create_market`, `agent_create_market_and_reveal`, `agent_create_market_reveal_v2`, `agent_buy`, `agent_buy_v2`, ...) | yes | no | no | no | no |
+| `AgentOpen` (`agent_create_market`, `agent_create_market_and_reveal`, `agent_create_market_reveal_v2`, `agent_buy`, `agent_buy_v2`, `agent_buy_traced`, `fund_data_spend`) | yes | no | no | no | no |
 | `AgentReduce` (`agent_sell`, `agent_sell_v2`, `close_trade`) | yes | yes | no | no | yes |
 | `AgentSettle` (`redeem`, `claim_pool_remainder`, `legacy_*`, `redeem_many`, `claim_pool_remainders`, `agent_claim_lp_fees`) | yes | yes | yes | yes | yes |
-| `PermissionlessSettle` (`settle_market`, `realize`, `collect_market_fees`) | yes | yes | yes | yes | yes |
-| `YieldAllocate` (`allocate_to_yield`, at queueing and at execution) | yes | no | no | no | yes |
+| `PermissionlessSettle` (`settle_market`, `settle_market_on`, `realize`, `collect_market_fees`) | yes | yes | yes | yes | yes |
+| `YieldAllocate` (`execute_op(AllocateToYield)` and the supply leg of `rebalance_yield`, checked when collateral would move) | yes | no | no | no | yes |
 | `YieldRecall` (`recall_from_yield`) | yes | yes | yes | yes | yes |
-| `Migrate` (`migrate_markets`, at queueing and at execution) | yes | no | no | yes | yes |
+| `Migrate` (`migrate_markets`) | yes | no | no | yes | yes |
+
+`exit_to_successor` is deliberately ungated: it only burns a holder's shares
+for successor shares the successor already minted, so blocking it in any mode
+would strand holders mid-migration without protecting anyone.
+`cancel_withdraw` is a `RequestWithdraw` since #501: before, it was refused
+while paused; it now stays open in `Paused` and `AgentsHalted` and closes only
+in `Emergency`.
 
 Depositor exit rights, mode by mode:
 
@@ -329,9 +351,12 @@ Depositor exit rights, mode by mode:
 pre-check (the agent runtime reads `mode()` once per tick and skips open-position
 tasks unless it is `Normal`). The pre-#272 flags are read as a fallback when
 `ModeState` is absent (`DrawdownTripped` becomes a halt; `Paused`, or a bare
-`Paused` from a pre-#46 deployment, becomes an admin pause with reason `legacy`)
-and are deleted on the first write; the treasury has no upgrade entrypoint, so
-existing deployments move by redeploying.
+`Paused` from a pre-#46 deployment, becomes an admin pause with reason `legacy`).
+Every write goes through one helper that persists `ModeState` derived from that
+read, so the first write after an upgrade keeps every reason. The flags are kept
+as mirrors rather than deleted: `Paused` is true in `Paused`/`Emergency`,
+`DrawdownTripped` follows the halt (it backs `drawdown_status().tripped`), so
+existing off-chain readers stay correct.
 
 ### Resolvability policy (#273)
 
@@ -409,6 +434,26 @@ The successor indexes received markets immediately, so their carried positions
 and cost basis are valued from the first ledger. Packets are versioned,
 authenticated by the predecessor, and idempotent.
 
+#### NAV during migration
+
+`compute_nav` adds a *carried* term for whatever the successor reports as this
+vault's balance (`assets_of`). The successor is chosen by an admin call, so
+that term is bounded by `MigrationCarriedBasis`: the floor value of every
+packet `migrate_markets` sent plus the idle collateral `migrate_idle` sent.
+The carried value is `min(successor_reported, basis)`, and the read goes
+through `try_assets_of`, so a trapping, malformed or negative report
+contributes zero instead of bricking withdrawals and settlement. Over-reporting
+emits `MigrationCarriedCapped { reported, basis }` from `request_withdraw`,
+`migrate_markets` and `migrate_idle`; `migration_carried()` exposes
+`(basis, reported, carried_used)` for operators.
+
+Using the packet's own floor as the basis means NAV cannot jump at the moment
+of migration in either direction. The asymmetry is deliberate: if migrated
+positions later resolve in the vault's favour the successor's honest report
+exceeds the basis and the old vault under-reports, but remaining holders
+realise that gain through `exit_to_successor`, which is share-based and
+ignores NAV.
+
 
 ### Core switches and retirement (#320)
 
@@ -455,11 +500,104 @@ A market-core moves through three states in a treasury: **current** (the
   item and, once a market is empty, remove it from the index, mark it settled
   and close its exposure, so the per-core counters stay exact.
 
-## Epoch-priced entry and exit
+## Epoch-priced entry and exit (#489)
 
-Deposits and withdrawal requests are queued for the first epoch boundary at least one full epoch after submission. The boundary snapshots NAV once and applies it to the entire batch. Shares minted in an epoch cannot be requested for withdrawal during the same epoch or the immediately following epoch, preventing same-ledger and same-epoch round trips.
+Deposits and withdrawal requests are queued for the first epoch boundary at
+least one full epoch after submission. The boundary snapshots NAV once and
+applies it to the entire batch. Shares minted in an epoch cannot be requested
+for withdrawal during the same epoch or the immediately following epoch,
+preventing same-ledger and same-epoch round trips.
 
-Bounded entry and exit fees (maximum 100 bps) reduce residual intra-epoch drift; fees remain in the vault and accrue to remaining holders. Pending deposits are excluded from NAV and refundable while paused. Pending redeems are released back to the owner for emergency handling. The FIFO ticket queue, virtual-share inflation guard, and queue reservation remain unchanged.
+Implemented as a request/settle/cancel lifecycle around the hourly,
+permissionless `close_epoch`:
+
+- **`request_deposit(from, amount)`** transfers the collateral in now but
+  mints nothing: it merges into `PendingDeposit(from)` targeting
+  `CurrentEpoch + 1` and raises `PendingDepositTotal` (which NAV subtracts,
+  so the escrow never moves the price for anyone). Repeated requests in the
+  same epoch merge; a request that would straddle an already-priced epoch
+  fails with `PendingNotSettled` — settle or cancel the old one first. The
+  target is "the next close that opens it plus its own close", not a
+  wall-clock time: settlement waits for `close_epoch` regardless of who
+  calls it.
+- **`request_redeem(owner, shares)`** runs the holding check, then moves the
+  shares out of `Shares(owner)` into `PendingRedeem` escrow. TotalShares is
+  unchanged, so the closing snapshot prices escrowed shares with everyone
+  else; they can no longer be transferred or spot-withdrawn.
+- **`settle_deposit(owner)`** requires `Epoch(pending.epoch).closed` (else
+  `EpochNotClosed`) and mints through `mint_at` at the snapshot pair
+  `(epoch.nav, epoch.supply)` — every deposit in the batch gets the same
+  price regardless of settlement order — then decrements
+  `PendingDepositTotal`.
+- **`settle_redeem(owner)`** prices at the same snapshot, removes the
+  escrowed shares from `TotalShares` (they were already out of the owner's
+  balance, so nothing is burned twice), pays `min(assets, idle −
+  queue_reserved)` immediately and queues any remainder as a normal
+  `WithdrawTicket` through the shared `pay_or_queue` path. No path burns
+  escrowed shares without paying or queueing their value.
+- **`cancel_deposit(owner)`** refunds the collateral any time before the
+  target epoch was priced, and while paused even after (an emergency exit
+  for capital that never became shares). **`cancel_redeem(owner)`** returns
+  the escrowed shares only while the vault is paused — an emergency can only
+  be declared from `Paused`, so the paused check covers it; otherwise
+  `NotPaused` and the shares settle at their epoch's snapshot instead.
+- **Holding period.** `LastMintEpoch` is stored as the minting epoch plus
+  one (`put_persistent`, so the TTL is extended on every write) and checked
+  without the old epoch-0 exemption: shares minted in epoch `E` may not be
+  requested for redemption until epoch `E + 2`. `transfer_shares` writes
+  `max(from, to)` to the recipient, so the period survives transfers to a
+  fresh address. Entries written before #489 stored the raw epoch; they read
+  one epoch *more* lenient, never stricter.
+- **Retiring the spot paths.** `enable_epoch_pricing()` (admin-only,
+  irreversible — it only removes a capability) sets `EpochPricing`; from
+  then on `deposit` and `request_withdraw` return `EpochPricingActive`
+  before doing anything else, and only the epoch path moves value.
+- **`close_epoch` snapshots only fresh marks** (`assert_marks_fresh`
+  before `compute_nav`), so a stale LP mark cannot price the whole batch.
+
+Bounded entry and exit fees (maximum 100 bps), which would reduce residual
+intra-epoch drift, are not part of #489 and remain a follow-up; fees would
+remain in the vault and accrue to remaining holders. Pending deposits are
+excluded from NAV and refundable while paused. Pending redeems are released
+back to the owner for emergency handling. The FIFO ticket queue, the
+virtual-share inflation guard, and queue reservation remain unchanged.
+
+Epoch records (`Epoch(id)`: `starts_at`, `nav`, `supply`, `closed`) live in
+persistent storage, not in the shared instance entry, so an hourly
+`close_epoch` cannot grow the instance toward the entry-size limit. Legacy
+deployments move their existing instance records with the permissionless
+`migrate_epochs(max)` until it returns 0 (`epoch_migration_status` reports the
+cursor); closed epochs archive naturally once no settlement extends their TTL.
+
+### Delayed admin ops (#500)
+
+Depositor collateral has no admin exit: `withdraw` is gone, and the powers
+that could move collateral or weaken the drawdown breaker are queued
+`AdminOp`s rather than entrypoints.
+
+| `AdminOp` (kind) | Checked again at execution |
+|---|---|
+| `SetYieldVenue(pool, max)` (0) | `max > 0`; no outstanding yield principal (`VenueHasPrincipal`). Resets venue health. |
+| `AllocateToYield(amount)` (1) | The venue still is the pool recorded at proposal (`VenueChanged`); not paused; `idle - amount >= QueueReserved` (`CapitalReserved`); venue enabled and not impaired; allocation cap; `idle - amount >= max(max_daily, min_idle)`. |
+| `SetDrawdownConfig(max, days)` (2) | `validate_drawdown_config`. The PnL ring is rebuilt for the new length keeping the newest `min(old, new)` days, walking back from `head_idx`; `DrawdownTripped` is never cleared. |
+| `ResetPnlWindow` (3) | Refused with `DrawdownTripped` while a trip is active. |
+| `RaiseDataGlobalCap(cap)` (4) | `cap >= 0`; `0` removes the ceiling. |
+
+`propose_op(op)` (admin) runs the static checks, refuses a second pending op
+of the same kind (`ProposalPending`), stores `PendingAdminOp { op,
+proposed_at, executable_at = now + config_delay(), expires_at = executable_at
++ OP_EXPIRY_SECS }` under `PendingOp(kind)` and returns a monotonic nonce
+(`OpNonce`), published in `AdminOpProposed`. `execute_op(kind)` is
+permissionless from `executable_at`; past `expires_at` it clears the op,
+publishes `AdminOpExpired` and returns `Ok(())` so the removal persists,
+without applying it. A failed execution reverts and leaves the op pending.
+`cancel_op(kind)` (admin) publishes `AdminOpCancelled`. The op slots are their
+own key space, separate from `PendingConfig`, `PendingPrice`, `PendingAgent`
+and `PendingDataBudget`.
+
+Instant, because they only reduce risk: `recall_from_yield`, `disable_yield`,
+pausing, `set_data_global_cap` (only below the current ceiling, else
+`PolicyLoosening`) and tightening through `propose_config`.
 
 ## Consequences
 
@@ -481,3 +619,19 @@ Bounded entry and exit fees (maximum 100 bps) reduce residual intra-epoch drift;
   - **Unindexed positions** (pre-migration, or received from a predecessor)
     are valued at zero until redeemed.
 - Agent activity is capped at 12 markets with open capital at once.
+
+## Queue servicing from Blend (#366)
+
+Queued withdrawal tickets are no longer hostage to whatever idle collateral
+happens to be outside Blend. A permissionless keeper entrypoint
+(`treasury.rebalance_yield`) recalls idle up to the liquidity policy's target
+whenever `QueueReserved > 0` or idle is below the low watermark — partially,
+when the pool is thin — and then serves the queue head-first through the same
+FIFO window drain that deposits and settlements use. Every spend path
+(`agent_buy(_v2)`, `agent_create_market*`, admin `withdraw`) runs one
+spendability check that recalls `amount + QueueReserved − idle` before
+refusing, so an agent trade cannot strand a ticket behind a
+`CapitalReserved` failure that a recall would have cured. See
+[ADR 0006](0006-blend-integration.md) for the policy bands, partial recalls
+and venue impairment.
+

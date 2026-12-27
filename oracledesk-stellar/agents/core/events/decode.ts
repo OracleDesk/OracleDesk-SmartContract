@@ -59,6 +59,12 @@ export type OracleDeskEvent = EventMeta &
     | { kind: "DisputeSettled"; marketId: bigint; verdict: AttestedOutcome; disputerWon: boolean; payout: bigint }
     | { kind: "PriceResolution"; marketId: bigint; price: bigint; priceTimestamp: bigint; outcome: Side; fromSnapshot: boolean }
     | { kind: "TracePublished"; traceId: bigint; marketId: bigint; agent: string; action: string; traceHash: string; ipfsCid: string }
+    | { kind: "TradeAuthorized"; marketId: bigint; agent: string; amount: bigint; marketTotal: bigint; dailyTotal: bigint }
+    | { kind: "NetExposureUpdated"; marketId: bigint; netMarket: bigint; netTotal: bigint }
+    | { kind: "PositionClosed"; marketId: bigint; amount: bigint }
+    | { kind: "FeesCollected"; marketId: bigint; amount: bigint }
+    | { kind: "MarketSettled"; marketId: bigint; redeemed: bigint; lpClaimed: bigint; settledBy: string }
+    | { kind: "PnlRealized"; marketId: bigint; cost: bigint; proceeds: bigint; pnl: bigint }
     /** Not a typed variant: `name` is the spec event name when it decoded. */
     | { kind: "Unknown"; name?: string; data?: Record<string, unknown> }
   );
@@ -181,6 +187,46 @@ export class EventDecoder {
           priceTimestamp: d.price_timestamp as bigint,
           outcome: side(d.outcome),
           fromSnapshot: (d.from_snapshot as boolean | undefined) ?? false,
+        };
+      case "treasury.TradeAuthorized":
+        return {
+          ...meta,
+          kind: "TradeAuthorized",
+          marketId: d.market_id as bigint,
+          agent: d.agent as string,
+          amount: d.amount as bigint,
+          marketTotal: d.market_total as bigint,
+          dailyTotal: d.daily_total as bigint,
+        };
+      case "treasury.NetExposureUpdated":
+        return {
+          ...meta,
+          kind: "NetExposureUpdated",
+          marketId: d.market_id as bigint,
+          netMarket: d.net_market as bigint,
+          netTotal: d.net_total as bigint,
+        };
+      case "treasury.PositionClosed":
+        return { ...meta, kind: "PositionClosed", marketId: d.market_id as bigint, amount: d.amount as bigint };
+      case "treasury.FeesCollected":
+        return { ...meta, kind: "FeesCollected", marketId: d.market_id as bigint, amount: d.amount as bigint };
+      case "treasury.MarketSettled":
+        return {
+          ...meta,
+          kind: "MarketSettled",
+          marketId: d.market_id as bigint,
+          redeemed: d.redeemed as bigint,
+          lpClaimed: d.lp_claimed as bigint,
+          settledBy: d.settled_by as string,
+        };
+      case "treasury.PnlRealized":
+        return {
+          ...meta,
+          kind: "PnlRealized",
+          marketId: d.market_id as bigint,
+          cost: d.cost as bigint,
+          proceeds: d.proceeds as bigint,
+          pnl: d.pnl as bigint,
         };
       case "reasoning_registry.TracePublished":
         return {

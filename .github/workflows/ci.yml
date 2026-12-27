@@ -195,6 +195,17 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+      # #488: Postgres lease variants of the agentd failover chaos suite.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: agents
+          POSTGRES_PASSWORD: agents
+          POSTGRES_DB: agents
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agents" --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -224,16 +235,36 @@ jobs:
       - name: Generate bindings from the built wasm
         run: ./scripts/gen-bindings.sh
 
+      - name: Verify generated binding wasm hashes
+        run: ./scripts/check-bindings-generated.sh
+
       - name: Check interface compatibility and versions
         env:
           INTERFACE_BASE_REF: origin/${{ github.base_ref || 'develop' }}
         run: make interface-check
 
+      - name: Check contract error ranges
+        run: make error-ranges
+
       - name: Fail if committed bindings are stale
         run: git diff --exit-code -- packages/bindings
 
+      - name: events.md matches the interface manifests
+        run: node --test scripts/gen-contract-docs/events-doc.test.mjs
+
+      - name: agents/core/fpmm.ts matches packages/core/src/fpmm.ts
+        run: node scripts/sync-core-copies.mjs --check
+
       - name: Install and build bindings packages
         run: ./scripts/ci/install-bindings.sh
+
+      # @oracledesk/core must exist before x402/agents resolve its dist exports.
+      - name: core — install, build, test (@oracledesk/core)
+        run: |
+          cd packages/core
+          npm install --no-audit --no-fund
+          npm run build
+          npm test
 
       - name: x402 — install, typecheck, test
         env:
@@ -253,6 +284,8 @@ jobs:
 
       # Fake-RPC fault injection against the real live adapter (#106).
       - name: agents — chaos tests
+        env:
+          AGENTS_PG_TEST_URL: postgres://agents:agents@localhost:5432/agents
         run: |
           cd agents
           npm run test:chaos
@@ -271,7 +304,7 @@ jobs:
           chmod +x /tmp/shfmt
           sudo mv /tmp/shfmt /usr/local/bin/shfmt
       - name: ShellCheck
-        run: shellcheck scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
+        run: shellcheck scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/check-bindings-generated.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
       - name: shfmt
         run: shfmt -i 2 -ci -d scripts/deploy-testnet.sh scripts/seed-market.sh scripts/demo.sh scripts/gen-bindings.sh scripts/create-issues.sh scripts/check-lockfiles.sh scripts/ci/*.sh scripts/test/stubs/*
       - name: Run bats script tests

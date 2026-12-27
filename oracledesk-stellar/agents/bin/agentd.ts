@@ -6,14 +6,16 @@
  *   npm run agentd -- [--once] [--tasks maker,trader] [--config agentd.json]
  *   npm run agentd -- kill --reason operator
  *   npm run agentd -- rearm --operator alice
+ *   npm run agentd -- traces [--requeue <key>]
  *
  * --once     run each enabled task exactly once and exit (the old CLIs)
- * --tasks    comma-separated subset of: maker, trader, guard, watcher, availability
+ * --tasks    comma-separated subset of: maker, trader, guard, watcher, availability, arbitrage
  *            (default maker,trader,guard; the watcher needs WATCHER_ENABLED=1 and
  *            WATCHER_SECRET_KEY, the availability task needs its own AVAIL_REPORTER_SECRET)
  * --config   JSON object of env-style overrides, e.g. {"TRADER_INTERVAL_MS": "30000"}
  * kill       write the persistent kill marker and signal the daemon's PID
  * rearm      remove the marker after operator approval
+ * traces     list dead/rejected pending traces; --requeue <key> returns one to pending
  *
  * Exit codes: 0 clean stop, 1 task failure (--once) / circuit open / lease
  * lost / shutdown with submissions in flight, 2 bad configuration, 3 killed,
@@ -22,9 +24,13 @@
  */
 import "dotenv/config";
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactString } from "../core/redact.js";
 import type { TraceStore } from "../core/trace.js";
+import { buildAgentManifest } from "../core/manifest.js";
+import { ensureAgentManifest } from "../runtime/manifest.js";
 import { ConfigError, EXIT_CONFIG, EXIT_KILLED, EXIT_TEMPFAIL, intEnv, parseAgentMode } from "../runtime/config.js";
 import {
   KILL_CODES,
@@ -36,19 +42,25 @@ import {
   type KillCode,
   type KillReason,
 } from "../runtime/kill-switch.js";
-import { LeaseHeldError, type Lease } from "../runtime/lease.js";
+import { LeaseHeldError, MultiLease, leaseName, type Lease } from "../runtime/lease.js";
+import { externalControlSource, type AgentControlScope, type BackendControlSource } from "../runtime/external-controls.js";
 import { jsonLogger, type Logger } from "../runtime/log.js";
 import { Runtime, type Task } from "../runtime/runtime.js";
 import type { StateStore } from "../runtime/state.js";
+import { arbitrageTask } from "../runtime/tasks/arbitrage.js";
 import { availabilityTask } from "../runtime/tasks/availability.js";
 import { guardTask } from "../runtime/tasks/guard.js";
 import { makerTask } from "../runtime/tasks/maker.js";
 import { traderTask } from "../runtime/tasks/trader.js";
 import { inventoryTask } from "../runtime/tasks/inventory.js";
 import type { StellarAdapter } from "../stellar/adapter.js";
+import { FeeBudget } from "../stellar/fee-budget.js";
+import { TransactionJournal } from "../stellar/journal.js";
+import { reconcileJournal } from "../stellar/reconcile.js";
 import { watcherTask } from "../runtime/tasks/watcher.js";
 import { ensureTraceChainReady, TraceChainConfigError } from "../runtime/tasks/trace-chain.js";
-import { loadAgentConfig } from "../core/config.js";
+import { loadAgentConfig, DeploymentsSchema } from "../core/config.js";
+import { TRACES, type PendingTrace } from "../runtime/tasks/traces.js";
 import {
   availabilityDeps,
   buildAdapter,
@@ -69,10 +81,11 @@ export interface AgentdArgs {
   once: boolean;
   tasks: string[];
   tasksExplicit: boolean;
-  command?: "kill" | "rearm";
+  command?: "kill" | "rearm" | "traces";
   reason?: KillCode;
   detail?: string;
   operator?: string;
+  requeue?: string;
   signal: boolean;
   config?: string;
 }
@@ -95,8 +108,9 @@ export function parseArgs(argv: string[]): AgentdArgs {
     else if (a === "--reason") args.reason = parseKillCode(argv[++i]);
     else if (a === "--detail") args.detail = argv[++i];
     else if (a === "--operator") args.operator = argv[++i];
+    else if (a === "--requeue") args.requeue = argv[++i];
     else if (a === "--no-signal") args.signal = false;
-    else if (!args.command && (a === "kill" || a === "rearm")) args.command = a;
+    else if (!args.command && (a === "kill" || a === "rearm" || a === "traces")) args.command = a;
     else throw new ConfigError(`unknown argument ${a}`);
   }
   if (args.tasks.length === 0) throw new ConfigError("--tasks needs at least one task");
@@ -105,7 +119,75 @@ export function parseArgs(argv: string[]): AgentdArgs {
     args.detail ??= "operator command";
   }
   if (args.command === "rearm" && !args.operator) throw new ConfigError("rearm requires --operator");
+  if (args.requeue !== undefined && args.command !== "traces") throw new ConfigError("--requeue is only valid with the traces command");
   return args;
+}
+
+const AGENTS_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = join(AGENTS_ROOT, "..");
+
+/**
+ * #482: `agentd traces [--requeue <key>]`. Pending traces live in the state
+ * store scoped by the treasury contract id, so the scope is recovered from
+ * the deployment record without loading a full agent config (no network
+ * probes). Lists dead and rejected traces; --requeue resets one to pending.
+ */
+async function tracesCommand(
+  env: NodeJS.ProcessEnv,
+  mode: ReturnType<typeof parseAgentMode>,
+  requeue: string | undefined,
+  log: Logger,
+): Promise<number> {
+  const network = env.STELLAR_NETWORK ?? "testnet";
+  const deploymentsFile = env.DEPLOYMENTS_FILE ?? env.DEPLOYMENTS_PATH ?? join(REPO_ROOT, "deployments", `${network}.json`);
+  let treasury: string | undefined;
+  try {
+    const parsed = DeploymentsSchema.safeParse(JSON.parse(readFileSync(deploymentsFile, "utf8")));
+    if (parsed.success) treasury = parsed.data.contracts.treasury;
+  } catch {
+    // handled below
+  }
+  if (!treasury) {
+    log.error("TRACES_NO_SCOPE", { deploymentsFile });
+    return EXIT_CONFIG;
+  }
+  const state = await createStateStore(mode, env, treasury);
+  if (requeue !== undefined) {
+    const t = state.get<PendingTrace>(TRACES, requeue);
+    if (!t) {
+      log.error("TRACES_REQUEUE_MISSING", { key: requeue });
+      return 1;
+    }
+    state.set<PendingTrace>(TRACES, requeue, {
+      ...t,
+      status: "pending",
+      attempts: 0,
+      rejection: undefined,
+      nextAttemptAt: undefined,
+      lastError: undefined,
+      maybeLanded: undefined,
+    });
+    await state.flush();
+    log.info("TRACES_REQUEUED", { key: requeue });
+    return 0;
+  }
+  const stuck = state.entries<PendingTrace>(TRACES).filter(([, t]) => t.status === "dead" || t.status === "rejected");
+  if (stuck.length === 0) {
+    log.info("TRACES_NONE", {});
+    return 0;
+  }
+  for (const [key, t] of stuck) {
+    log.info("TRACES_STUCK", {
+      key,
+      status: t.status,
+      action: t.action,
+      marketId: t.marketId.toString(),
+      attempts: t.attempts,
+      rejection: t.rejection,
+      lastError: t.lastError,
+    });
+  }
+  return 0;
 }
 
 export interface AgentdOverrides {
@@ -125,13 +207,93 @@ type TaskFactory = (env: NodeJS.ProcessEnv) => Task | Promise<Task>;
  * state store is keyed by. */
 type SendGuard = { check?: () => void | Promise<void> };
 
+interface RuntimeScope {
+  treasury?: string;
+  adapter?: StellarAdapter;
+  state?: StateStore;
+  journal?: TransactionJournal;
+  feeBudget?: FeeBudget;
+  networkPassphrase?: string;
+  traceStore?: TraceStore;
+  /** #487: every agent address a task signs as (lease keys). */
+  agentAddresses?: Set<string>;
+  /** #487: Backend agent_controls scopes this runtime answers for. */
+  controlScopes?: Set<AgentControlScope>;
+  /** #487: unguarded adapter for the on-chain halt path (must fire even while paused/killed). */
+  haltAdapter?: StellarAdapter;
+}
+
 function defaultFactories(
-  scope: { treasury?: string; adapter?: StellarAdapter; traceStore?: TraceStore },
+  scope: RuntimeScope,
   sendGuard: SendGuard,
 ): Record<string, TaskFactory> {
   /** One store for the whole process: every published CID is one this task can re-pin. */
   const storeFor = (cfg: Awaited<ReturnType<typeof loadAgentConfig>>): TraceStore =>
     (scope.traceStore ??= sharedTraceStore(cfg, undefined));
+  const sharedResources = async (cfg: Awaited<ReturnType<typeof loadAgentConfig>>) => {
+    if (cfg.mode !== "live") return { state: undefined, journal: undefined, feeBudget: undefined };
+    scope.networkPassphrase ??= cfg.networkPassphrase;
+    scope.state ??= await createStateStore(cfg.mode, cfg.env, cfg.deployments.contracts.treasury);
+    scope.journal ??= new TransactionJournal(
+      cfg.env.AGENT_JOURNAL_PATH || join(dirname(cfg.env.AGENT_STATE_PATH || "./.agent-state/state.json"), "journal.jsonl"),
+    );
+    await scope.journal.open();
+    scope.feeBudget ??= new FeeBudget(scope.state, cfg.fee.maxDailyFees, () => Math.floor(Date.now() / 1000));
+    scope.feeBudget.prune();
+    return { state: scope.state, journal: scope.journal, feeBudget: scope.feeBudget };
+  };
+  const checkedManifests = new Set<string>();
+  const manifestReady = async (
+    cfg: Awaited<ReturnType<typeof loadAgentConfig>>,
+    adapter: StellarAdapter,
+  ): Promise<void> => {
+    if (cfg.mode !== "live") return;
+    const key = cfg.agentAddress;
+    if (checkedManifests.has(key)) return;
+    const agentDir = dirname(dirname(fileURLToPath(import.meta.url)));
+    const packageJson = JSON.parse(readFileSync(join(agentDir, "package.json"), "utf8")) as { version?: unknown };
+    if (typeof packageJson.version !== "string" || packageJson.version.length === 0) {
+      throw new ConfigError("agent package.json must declare a version for manifest identity");
+    }
+    let gitCommit = cfg.env.GIT_COMMIT?.trim();
+    if (!gitCommit) {
+      try {
+        gitCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dirname(agentDir), encoding: "utf8" }).trim();
+      } catch {
+        throw new ConfigError("live agent startup needs GIT_COMMIT when the source checkout has no .git metadata");
+      }
+    }
+    if (!gitCommit || !/^[0-9a-f]{7,40}$/i.test(gitCommit)) {
+      throw new ConfigError("manifest GIT_COMMIT must be a 7-40 character hexadecimal commit id");
+    }
+    const lockfile = readFileSync(join(agentDir, "package-lock.json"), "utf8");
+    const manifest = buildAgentManifest({
+      strategy: { name: cfg.env.AGENT_MANIFEST_NAME ?? "oracledesk-agentd", version: packageJson.version, gitCommit },
+      model: null,
+      promptTemplate: null,
+      config: cfg as unknown as Record<string, unknown>,
+      nodeVersion: process.version,
+      lockfile,
+    });
+    const result = await ensureAgentManifest({
+      agent: cfg.agentAddress,
+      manifest,
+      registry: {
+        manifestHead: (agent) => adapter.manifestHead(agent),
+        commitManifest: async (agent, hash, uri) => {
+          const committed = await adapter.commitManifest(agent, hash, uri);
+          if (committed.dryRun) throw new ConfigError("manifest commit cannot run in dry-run mode");
+          return committed.value;
+        },
+      },
+      traceStore: storeFor(cfg),
+      autoCommit: cfg.env.MANIFEST_AUTO_COMMIT === "1",
+    });
+    cfg.env.MANIFEST_VERSION = String(result.version);
+    cfg.env.MANIFEST_HASH = result.hash;
+    adapter.setManifestVersion(result.version);
+    checkedManifests.add(key);
+  };
   /**
    * #349: before a live task publishes, legacy mode must not face an agent
    * that already chains, and chained mode needs a signer bound on-chain.
@@ -139,7 +301,9 @@ function defaultFactories(
    */
   const checkedChains = new Set<string>();
   const traceChainReady = async (cfg: Awaited<ReturnType<typeof loadAgentConfig>>, adapter: StellarAdapter): Promise<void> => {
-    if (cfg.mode !== "live" || checkedChains.has(adapter.agent)) return;
+    if (cfg.mode !== "live") return;
+    await manifestReady(cfg, adapter);
+    if (checkedChains.has(adapter.agent)) return;
     try {
       await ensureTraceChainReady(adapter, traceChainFor(cfg), jsonLogger());
     } catch (err) {
@@ -148,66 +312,109 @@ function defaultFactories(
     }
     checkedChains.add(adapter.agent);
   };
+  /**
+   * #487: record the signing agent address (per-address lease key), the
+   * Backend control scope it answers for, and — for treasury agents — an
+   * unguarded adapter the on-chain halt can use while sends are paused.
+   */
+  const claimAgent = (
+    cfg: Awaited<ReturnType<typeof loadAgentConfig>>,
+    control: AgentControlScope,
+    halt = true,
+  ): void => {
+    (scope.agentAddresses ??= new Set()).add(cfg.agentAddress);
+    (scope.controlScopes ??= new Set()).add(control);
+    if (halt) scope.haltAdapter ??= buildAdapter(cfg);
+  };
+  // #479: every agentd adapter must send inside a Runtime.submit scope;
+  // the halt adapter stays unscoped because it runs while sends are paused.
+  const scoped = { requireSubmitScope: true } as const;
+  const lane = (t: Task, agentAddress: string): Task => ({ ...t, sourceAccount: agentAddress });
   return {
     maker: async (env) => {
       const cfg = await loadAgentConfig({ role: "maker", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
+      claimAgent(cfg, "MARKET_MAKER");
       await traceChainReady(cfg, adapter);
-      return makerTask(makerDeps(cfg, adapter, cfg.deployments, storeFor(cfg)), {
+      return lane(makerTask(makerDeps(cfg, adapter, cfg.deployments, storeFor(cfg)), {
         intervalMs: intEnv(env, "MAKER_INTERVAL_MS", 5 * 60_000),
         jitterMs: intEnv(env, "MAKER_JITTER_MS", 15_000),
-      });
+      }), cfg.agentAddress);
     },
     trader: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
+      claimAgent(cfg, "TRADER");
       await traceChainReady(cfg, adapter);
-      return traderTask(traderDeps(cfg, adapter, cfg.deployments, () => Math.floor(Date.now() / 1000), undefined, traderRiskCheck(adapter), storeFor(cfg)), {
+      return lane(traderTask(traderDeps(cfg, adapter, cfg.deployments, () => Math.floor(Date.now() / 1000), undefined, traderRiskCheck(adapter), storeFor(cfg)), {
         intervalMs: intEnv(env, "TRADER_INTERVAL_MS", 60_000),
         jitterMs: intEnv(env, "TRADER_JITTER_MS", 5_000),
-      });
+      }), cfg.agentAddress);
     },
     inventory: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
+      claimAgent(cfg, "TRADER");
       await traceChainReady(cfg, adapter);
-      return inventoryTask(inventoryDeps(cfg, adapter, cfg.deployments), {
+      return lane(inventoryTask(inventoryDeps(cfg, adapter, cfg.deployments), {
         intervalMs: intEnv(env, "INVENTORY_INTERVAL_MS", 60_000),
         jitterMs: intEnv(env, "INVENTORY_JITTER_MS", 5_000),
-      });
+      }), cfg.agentAddress);
     },
     // The proposal watcher (#275): a dedicated key, off unless WATCHER_ENABLED.
     watcher: async (env) => {
       const cfg = await loadAgentConfig({ role: "watcher", env, argv: [] });
+      const resources = await sharedResources(cfg);
       if (!cfg.watcher.enabled) throw new ConfigError("the watcher task needs WATCHER_ENABLED=1");
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg);
+      const adapter = buildAdapter(cfg, undefined, { ...scoped, ...resources });
+      claimAgent(cfg, "ALL", false);
       await traceChainReady(cfg, adapter);
-      return watcherTask(watcherDeps(cfg, adapter, storeFor(cfg)), { intervalMs: cfg.watcher.intervalMs, jitterMs: 1_000 });
+      return lane(await watcherTask(watcherDeps(cfg, adapter, storeFor(cfg)), { intervalMs: cfg.watcher.intervalMs, jitterMs: 1_000 }), cfg.agentAddress);
     },
     // Trace availability (#325): off unless explicitly named in --tasks.
     availability: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
       scope.treasury ??= cfg.deployments.contracts.treasury;
-      const adapter = buildReporterAdapter(cfg, env, sendGuard);
+      const adapter = buildReporterAdapter(cfg, env, sendGuard, scoped);
+      claimAgent(cfg, "TRADER");
       const store = storeFor(cfg);
-      return availabilityTask(availabilityDeps(adapter, store, env), {
+      return lane(availabilityTask(availabilityDeps(adapter, store, env), {
         intervalMs: intEnv(env, "AVAIL_INTERVAL_MS", 15 * 60_000, 1),
         jitterMs: intEnv(env, "AVAIL_JITTER_MS", 5_000),
-      });
+      }), adapter.agent ?? cfg.agentAddress);
+    },
+    // Cross-market arbitrage (#108/#368): registered, off unless ARB_ENABLED=1.
+    arbitrage: async (env) => {
+      const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
+      if (!cfg.arb.enabled) throw new ConfigError("the arbitrage task needs ARB_ENABLED=1");
+      scope.treasury ??= cfg.deployments.contracts.treasury;
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
+      claimAgent(cfg, "TRADER");
+      await traceChainReady(cfg, adapter);
+      return lane(arbitrageTask({ adapter, cfg: cfg.arb, traceStore: storeFor(cfg), traceChain: traceChainFor(cfg), nowSecs: () => Math.floor(Date.now() / 1000) }, {
+        intervalMs: intEnv(env, "ARB_INTERVAL_MS", 60_000),
+      }), cfg.agentAddress);
     },
     guard: async (env) => {
       const cfg = await loadAgentConfig({ role: "trader", env, argv: [] });
+      const resources = await sharedResources(cfg);
       scope.treasury = cfg.deployments.contracts.treasury;
-      const adapter = buildAdapter(cfg, sendGuard);
+      const adapter = buildAdapter(cfg, sendGuard, { ...scoped, ...resources });
       scope.adapter ??= adapter;
-      return guardTask(adapter, intEnv(env, "GUARD_INTERVAL_MS", 30_000));
+      claimAgent(cfg, "TRADER");
+      await manifestReady(cfg, adapter);
+      return lane(guardTask({ adapter }, { intervalMs: intEnv(env, "GUARD_INTERVAL_MS", 30_000) }), cfg.agentAddress);
     },
   };
 }
@@ -217,6 +424,7 @@ export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: A
   const log = o.log ?? jsonLogger();
   let runtime!: Runtime;
   let killSwitch!: KillSwitch;
+  let external: BackendControlSource | undefined;
   let args!: AgentdArgs;
   let env!: NodeJS.ProcessEnv;
   let mode!: ReturnType<typeof parseAgentMode>;
@@ -225,31 +433,44 @@ export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: A
     const overrides = args.config ? (JSON.parse(readFileSync(args.config, "utf8")) as Record<string, unknown>) : {};
     env = { ...baseEnv, ...Object.fromEntries(Object.entries(overrides).map(([k, v]) => [k, String(v)])) };
     mode = parseAgentMode(env);
+    if (args.command === "traces") {
+      return await tracesCommand(env, mode, args.requeue, log);
+    }
     if (args.command) {
       const state = o.state ?? await createStateStore(mode, env, "agentd");
-      const killSwitch = new KillSwitch({ state, file: killFilePath(env), log });
-      if (args.command === "kill") {
-        const reason: KillReason = { code: args.reason!, detail: args.detail!, at: Date.now() };
-        await killSwitch.trip(reason);
-        if (args.signal) {
-          const pid = readLeasePid(env);
-          if (pid === undefined) log.warn("KILL_SIGNAL_NO_PID");
-          else {
-            try {
-              process.kill(pid, "SIGUSR2");
-              log.info("KILL_SIGNAL_SENT", { pid });
-            } catch (err) {
-              log.warn("KILL_SIGNAL_FAILED", { pid, err });
+      external = externalControlSource(env, {
+        scopes: ["ALL", "MARKET_MAKER", "TRADER"],
+        failClosed: mode === "live",
+        log,
+      });
+      const killSwitch = new KillSwitch({ state, file: killFilePath(env), log, external });
+      try {
+        if (args.command === "kill") {
+          const reason: KillReason = { code: args.reason!, detail: args.detail!, at: Date.now() };
+          await killSwitch.trip(reason);
+          if (args.signal) {
+            const pid = readLeasePid(env);
+            if (pid === undefined) log.warn("KILL_SIGNAL_NO_PID");
+            else {
+              try {
+                process.kill(pid, "SIGUSR2");
+                log.info("KILL_SIGNAL_SENT", { pid });
+              } catch (err) {
+                log.warn("KILL_SIGNAL_FAILED", { pid, err });
+              }
             }
           }
+          return EXIT_KILLED;
         }
-        return EXIT_KILLED;
+        await killSwitch.rearm(args.operator!);
+        return 0;
+      } finally {
+        await external?.close();
+        external = undefined;
       }
-      await killSwitch.rearm(args.operator!);
-      return 0;
     }
 
-    const real: { treasury?: string; adapter?: StellarAdapter; traceStore?: TraceStore } = {};
+    const real: RuntimeScope = {};
     const sendGuard: SendGuard = {};
     const factories = o.taskFactories ?? defaultFactories(real, sendGuard);
     const autoGuard = !o.taskFactories && !args.tasksExplicit && args.tasks.includes("maker") && args.tasks.includes("trader");
@@ -262,15 +483,26 @@ export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: A
       }),
     );
     const scope = o.taskFactories ? "agentd" : real.treasury ?? "agentd";
-    const state = o.state ?? await createStateStore(mode, env, scope);
+    const state = o.state ?? real.state ?? await createStateStore(mode, env, scope);
+    // #487: the Backend agent_controls pause channel, scoped to the tasks this
+    // runtime actually runs. Absent AGENT_CONTROLS_PG_URL there is none.
+    const controlScopes = [...(real.controlScopes ?? new Set<AgentControlScope>())];
+    external = externalControlSource(env, {
+      scopes: controlScopes.length > 0 ? controlScopes : ["ALL"],
+      failClosed: mode === "live",
+      log,
+    });
     killSwitch = new KillSwitch({
       state,
       file: killFilePath(env),
       log,
+      external,
       onTrip: (reason) => {
         if (runtime) runtime.kill(reason);
         if (!o.taskFactories) {
-          void startOnchainHalt({ state, log, file: killFilePath(env), adapter: () => real.adapter });
+          // The halt must fire even while sends are paused or the switch is
+          // already tripped, so it uses the unguarded adapter (#487).
+          void startOnchainHalt({ state, log, file: killFilePath(env), adapter: () => real.haltAdapter ?? real.adapter });
         }
       },
     });
@@ -278,13 +510,73 @@ export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: A
       const reason = await killSwitch.check();
       if (reason) throw new KilledError(reason);
     };
+    // #487: one lease per agent address this process signs as, acquired in
+    // sorted order under a single onLost. Custom task factories keep the
+    // legacy single lease.
+    const agentAddresses = [...(real.agentAddresses ?? new Set<string>())].sort();
+    let lease = o.lease;
+    let leaseNames: string[] = [];
+    if (!lease) {
+      // An explicit AGENT_LEASE_PATH is a single shared lock by definition;
+      // per-address leases only apply to the default paths.
+      if (agentAddresses.length > 1 && !env.AGENT_LEASE_PATH) {
+        const members = agentAddresses.map((address) => ({ name: leaseName(address), lease: createLease(env, address) }));
+        lease = new MultiLease(members);
+        leaseNames = members.map((m) => m.name);
+      } else {
+        const address = agentAddresses[0];
+        lease = createLease(env, address);
+        leaseNames = address ? [leaseName(address)] : ["agent"];
+      }
+    }
     runtime = new Runtime({
       tasks,
       state,
-      lease: o.lease ?? createLease(env),
+      lease,
       killSwitch,
       log,
       ...runtimeOptions(env),
+      onStart: async () => {
+        if (!real.journal || !real.adapter || !real.networkPassphrase) return;
+        const report = await reconcileJournal(real.journal, real.adapter.rpcServer(), {
+          networkPassphrase: real.networkPassphrase,
+          nowUnix: () => Math.floor(Date.now() / 1000),
+        });
+        for (const outcome of report) {
+          log.info("JOURNAL_RECONCILED", {
+            id: outcome.id,
+            result: outcome.result,
+            ...(outcome.hash ? { hash: outcome.hash } : {}),
+            ...(outcome.feeCharged !== undefined ? { feeCharged: outcome.feeCharged } : {}),
+          });
+          if (outcome.result === "confirmed" || outcome.result === "failed") {
+            if (outcome.feeCharged !== undefined) real.feeBudget?.settle(outcome.id, outcome.feeCharged);
+            else real.feeBudget?.release(outcome.id);
+          } else if (outcome.result === "expired") {
+            real.feeBudget?.release(outcome.id);
+          }
+        }
+        const unresolved = report.filter((item) => item.result === "unresolved");
+        for (const outcome of unresolved) log.error("JOURNAL_UNRESOLVED", {
+          id: outcome.id,
+          result: outcome.result,
+          ...(outcome.hash ? { hash: outcome.hash } : {}),
+        });
+        await real.journal.compact({
+          keepDays: intEnv(env, "AGENT_JOURNAL_RETENTION_DAYS", 7, 0),
+          unresolvedIds: new Set(unresolved.map((item) => item.id)),
+        });
+        if (unresolved.length > 0 && env.AGENT_JOURNAL_FORCE !== "1" && env.AGENT_JOURNAL_FORCE !== "true") {
+          throw new Error(`unresolved journal entries: ${unresolved.map((item) => item.id).join(", ")}`);
+        }
+      },
+    });
+    log.info("AGENT_OWNERSHIP", {
+      mode: env.AGENT_OWNERSHIP ?? "exclusive",
+      agents: agentAddresses,
+      leases: o.lease ? ["injected"] : leaseNames,
+      controls: external ? "backend" : "none",
+      controlScopes: external ? controlScopes : [],
     });
     log.info("AGENTD_CONFIG", { mode, once: args.once, tasks: taskNames });
   } catch (err) {
@@ -312,6 +604,7 @@ export async function runAgentd(argv: string[], baseEnv: NodeJS.ProcessEnv, o: A
     return 1;
   } finally {
     cleanup?.();
+    await external?.close();
   }
 }
 

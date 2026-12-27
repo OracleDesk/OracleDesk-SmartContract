@@ -18,6 +18,7 @@ import {
 } from "./trace-api.js";
 import { createRegistryTraceRepository, type RegistryTraceRepository } from "./registry-trace-repository.js";
 import { logger } from "./logger.js";
+import { EntitlementVerifier } from "./entitlement.js";
 import { createMetrics, startMetricsServer, type X402Metrics } from "./metrics.js";
 import { receiptSignerFromEnv } from "./receipt-keys.js";
 import {
@@ -25,9 +26,14 @@ import {
   refundPolicyFromEnv,
   sweepRefunds,
 } from "./refunds.js";
+import { statusChallengeKeyFromEnv } from "./payment-status.js";
 
 /** Soroban RPC for a payment network; always chosen from the entry's network. */
 function rpcUrlFor(network: string): string {
+  if (network === "stellar:local") {
+    // #481: hermetic quickstart E2E only; never a real network.
+    return process.env.STELLAR_LOCAL_RPC_URL ?? "http://localhost:8000/soroban/rpc";
+  }
   return network === "stellar:testnet"
     ? (process.env.STELLAR_TESTNET_RPC_URL ??
         "https://soroban-testnet.stellar.org")
@@ -149,6 +155,11 @@ export function traceOptionsFromEnv(
 }
 
 async function main() {
+  // #481: the local network exists only for the hermetic E2E; refuse it in
+  // production so a misconfigured env can never expose a fake payTo.
+  if (process.env.X402_LOCAL_NETWORK === "1" && process.env.NODE_ENV === "production") {
+    throw new Error("X402_LOCAL_NETWORK=1 is refused when NODE_ENV=production");
+  }
   const { ledger, leases, store } = await buildLedger(process.env);
   // Refunds (#279): settled-but-undelivered payments past the redelivery
   // window are refunded from a dedicated account. Fail fast on a missing key.
@@ -199,7 +210,22 @@ async function main() {
     throw error;
   }
   const built = await buildRepository();
+  // #481: stellar:local, enabled only by X402_LOCAL_NETWORK=1, for the
+  // hermetic quickstart E2E. X402_PRICE_ASSET is the local SAC contract id.
+  const localNet =
+    process.env.X402_LOCAL_NETWORK === "1" &&
+    process.env.LOCAL_SERVER_STELLAR_ADDRESS &&
+    process.env.LOCAL_FACILITATOR_URL
+      ? [
+          {
+            network: "stellar:local" as const,
+            payTo: process.env.LOCAL_SERVER_STELLAR_ADDRESS,
+            facilitatorUrl: process.env.LOCAL_FACILITATOR_URL,
+          },
+        ]
+      : [];
   const networks = [
+    ...localNet,
     ...(process.env.TESTNET_SERVER_STELLAR_ADDRESS &&
     process.env.TESTNET_FACILITATOR_URL
       ? [
@@ -229,6 +255,36 @@ async function main() {
     defaultMetrics: true,
   });
   const paymentsDisabled = process.env.PAYMENTS_DISABLED === "1";
+
+  // ── #535: entitlement verifier ────────────────────────────────────────────
+  const entJwksUrl = process.env.X402_ENTITLEMENT_JWKS_URL;
+  if (entJwksUrl && !/^https:\/\//.test(entJwksUrl) && !/^http:\/\/(127\.0\.0\.1|localhost)/.test(entJwksUrl)) {
+    throw new Error("X402_ENTITLEMENT_JWKS_URL must use https: (or loopback http: for tests)");
+  }
+  const entitlementStore = await createStore(process.env.X402_STORE);
+  if (
+    entJwksUrl &&
+    (process.env.X402_STORE ?? "memory") === "memory" &&
+    process.env.NODE_ENV === "production"
+  ) {
+    throw new Error(
+      "Entitlements (X402_ENTITLEMENT_JWKS_URL) require X402_STORE=redis in production " +
+        "(see #343 — MemoryStore cannot see Backend revocations across replicas)"
+    );
+  }
+  const entitlement = entJwksUrl
+    ? new EntitlementVerifier({
+        jwksUrl: entJwksUrl,
+        audience: process.env.X402_ENTITLEMENT_AUDIENCE ?? "oracledesk-x402",
+        issuer: "oracledesk-backend",
+        jwksTtlMs: Number(process.env.X402_ENTITLEMENT_JWKS_TTL_SECS ?? 300) * 1000,
+        clockSkewSecs: Number(process.env.X402_ENTITLEMENT_CLOCK_SKEW_SECS ?? 30),
+        maxUses: Number(process.env.X402_ENTITLEMENT_MAX_USES ?? 5),
+        store: entitlementStore,
+      })
+    : undefined;
+  // ── end #535 ──────────────────────────────────────────────────────────────
+
   const app = createTraceApi({
     logger,
     metrics,
@@ -243,6 +299,12 @@ async function main() {
       ).sequence;
     },
     adminToken: process.env.X402_ADMIN_TOKEN,
+    statusChallengeKey: statusChallengeKeyFromEnv(process.env, (msg) => logger.warn(msg)),
+    refundPolicy,
+    refundSweepMs: Number(process.env.X402_REFUND_SWEEP_MS ?? 60_000),
+    ...(process.env.X402_STATUS_RATE_PER_MIN
+      ? { statusRatePerMin: Number(process.env.X402_STATUS_RATE_PER_MIN) }
+      : {}),
     requireAllNetworks: process.env.X402_REQUIRE_ALL_NETWORKS !== "false",
     traceLoadTimeoutMs: Number(process.env.X402_TRACE_LOAD_TIMEOUT_MS ?? 10000),
     maxTimeoutSeconds: Number(process.env.X402_MAX_TIMEOUT_SECONDS ?? 60),
@@ -253,7 +315,9 @@ async function main() {
     paymentsDisabled,
     ...traceOptionsFromEnv(process.env, metrics),
     price: process.env.TRACE_PRICE_USDC ?? "0.01",
+    ...(process.env.X402_PRICE_ASSET ? { priceAsset: process.env.X402_PRICE_ASSET } : {}),
     networks,
+    ...(entitlement ? { entitlement } : {}),
   });
 
   try {
