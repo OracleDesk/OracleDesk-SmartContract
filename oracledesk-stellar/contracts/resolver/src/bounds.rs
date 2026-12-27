@@ -32,8 +32,8 @@ fn check_window(window: u64) -> Result<(), Error> {
     }
 }
 
-/// Returns `Err(InvalidConfig)` if `staleness` is outside `[MIN_STALENESS_SECS,
-/// MAX_STALENESS_SECS]`.
+/// Returns `Err(InvalidConfig)` if `staleness` is outside
+/// `[MIN_STALENESS_SECS, MAX_STALENESS_SECS]`.
 fn check_staleness(staleness: u64) -> Result<(), Error> {
     if staleness < MIN_STALENESS_SECS || staleness > MAX_STALENESS_SECS {
         Err(Error::InvalidConfig)
